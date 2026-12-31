@@ -137,7 +137,10 @@ pub struct ChatInfo {
     pub id: i64,
     pub title: String,
     pub last_message: Option<String>,
+    pub last_message_id: i64,
     pub unread_count: u32,
+    pub is_marked_as_unread: bool,
+    pub notification_mode: Option<ChatNotificationMode>,
     /// Позиция в основном списке или архиве; чем больше, тем выше чат.
     pub order: i64,
     pub is_channel: bool,
@@ -155,9 +158,21 @@ pub struct ChatInfo {
     pub is_archived: bool,
     /// Для личного чата — id пользователя, иначе 0.
     pub user_id: i64,
+    /// Чат не личный/секретный, из него можно выйти через leaveChat.
+    pub can_leave: bool,
+    pub can_be_deleted_only_for_self: bool,
+    pub can_be_deleted_for_all_users: bool,
     /// Присутствие собеседника в личном чате (токен userStatus*),
     /// пустая строка — данных нет.
     pub presence: String,
+}
+
+/// Настройка уведомлений о сообщениях для отдельного чата.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ChatNotificationMode {
+    Inherited,
+    Enabled,
+    Muted,
 }
 
 /// Реакция на сообщение.
@@ -295,6 +310,7 @@ pub trait ClientObserver: Send + Sync {
     fn on_authorization_state(&self, state: AuthState, hint: String);
     fn on_chats_changed(&self);
     fn on_private_chat_created(&self, chat: ChatInfo);
+    fn on_group_chat_created(&self, chat: ChatInfo);
     fn on_messages_changed(&self, chat_id: i64);
     fn on_topics_changed(&self, chat_id: i64);
     fn on_error(&self, message: String);

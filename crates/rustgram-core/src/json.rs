@@ -4,8 +4,8 @@
 //! числовые поля читаются через `as_i64_flex`.
 
 use crate::model::{
-    AuthState, ChatInfo, GiftInfo, MessageInfo, MessageKind, ReactionInfo, ReceivedGiftInfo,
-    TopicInfo, UserInfo,
+    AuthState, ChatInfo, ChatNotificationMode, GiftInfo, MessageInfo, MessageKind, ReactionInfo,
+    ReceivedGiftInfo, TopicInfo, UserInfo,
 };
 use serde_json::{Value, json};
 
@@ -345,6 +345,14 @@ pub fn chat_photo_file_id(photo: &Value) -> i32 {
         .unwrap_or(0)
 }
 
+pub fn chat_notification_mode(settings: &Value) -> Option<ChatNotificationMode> {
+    match settings.get("use_default_mute_for")?.as_bool()? {
+        true => Some(ChatNotificationMode::Inherited),
+        false if get_i64(settings, "mute_for")? > 0 => Some(ChatNotificationMode::Muted),
+        false => Some(ChatNotificationMode::Enabled),
+    }
+}
+
 pub fn parse_chat(value: &Value) -> ChatInfo {
     let chat_type = value.get("type").map(type_of).unwrap_or("");
     let order = value.get("positions").and_then(chat_order).unwrap_or(0);
@@ -368,7 +376,12 @@ pub fn parse_chat(value: &Value) -> ChatInfo {
             .get("last_message")
             .and_then(|message| message.get("content"))
             .and_then(message_preview),
+        last_message_id: sent_message_id(value.get("last_message")),
         unread_count: get_i64(value, "unread_count").unwrap_or(0).max(0) as u32,
+        is_marked_as_unread: get_bool(value, "is_marked_as_unread"),
+        notification_mode: value
+            .get("notification_settings")
+            .and_then(chat_notification_mode),
         order,
         is_channel: chat_type == "chatTypeSupergroup"
             && value
@@ -383,10 +396,21 @@ pub fn parse_chat(value: &Value) -> ChatInfo {
         is_pinned: value.get("positions").and_then(is_pinned).unwrap_or(false),
         is_archived: value.get("positions").map(is_archived).unwrap_or(false),
         user_id,
+        can_leave: order != 0 && matches!(chat_type, "chatTypeBasicGroup" | "chatTypeSupergroup"),
+        can_be_deleted_only_for_self: get_bool(value, "can_be_deleted_only_for_self"),
+        can_be_deleted_for_all_users: get_bool(value, "can_be_deleted_for_all_users"),
         // Присутствие приходит не в объекте chat, а в user: движок
         // заполняет поле из кеша пользователей.
         presence: String::new(),
     }
+}
+
+pub fn sent_message_id(message: Option<&Value>) -> i64 {
+    message
+        .filter(|message| message.get("sending_state").is_none_or(Value::is_null))
+        .and_then(|message| get_i64(message, "id"))
+        .filter(|id| *id > 0)
+        .unwrap_or(0)
 }
 
 fn caption_text(content: &Value) -> Option<String> {

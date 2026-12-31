@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::TelegramClient;
-use crate::model::{AuthState, ChatInfo, ClientConfig, ClientObserver, MessageKind};
+use crate::model::{
+    AuthState, ChatInfo, ChatNotificationMode, ClientConfig, ClientObserver, MessageKind,
+};
 use crate::transport::JsonTransport;
 
 struct ScriptedTransport {
@@ -85,6 +87,7 @@ struct ObserverState {
     auth: Vec<AuthState>,
     chats_changed: usize,
     created_private_chats: Vec<ChatInfo>,
+    created_group_chats: Vec<ChatInfo>,
     messages_changed: Vec<i64>,
     topics_changed: Vec<i64>,
     errors: Vec<String>,
@@ -117,6 +120,10 @@ impl ClientObserver for RecordingObserver {
 
     fn on_private_chat_created(&self, chat: ChatInfo) {
         self.state.lock().unwrap().created_private_chats.push(chat);
+    }
+
+    fn on_group_chat_created(&self, chat: ChatInfo) {
+        self.state.lock().unwrap().created_group_chats.push(chat);
     }
 
     fn on_messages_changed(&self, chat_id: i64) {
@@ -766,6 +773,398 @@ fn chat_updates_apply_position_preview_and_read_state() {
         wait_until(|| (client.chats()[0].unread_count == 0).then_some(())).is_some(),
         "updateChatReadInbox должен сбрасывать счётчик"
     );
+}
+
+#[test]
+fn chat_notification_settings_preserve_other_values_and_apply_updates() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+    let mut value = chat(42, "Чат", 1);
+    value["notification_settings"] = json!({
+        "@type": "chatNotificationSettings",
+        "use_default_mute_for": false,
+        "mute_for": 0,
+        "use_default_sound": false,
+        "sound_id": 0,
+        "use_default_show_preview": false,
+        "show_preview": false,
+        "use_default_mute_stories": true,
+        "mute_stories": false,
+        "use_default_story_sound": true,
+        "story_sound_id": 0,
+        "use_default_show_story_poster": true,
+        "show_story_poster": true,
+        "use_default_disable_pinned_message_notifications": true,
+        "disable_pinned_message_notifications": false,
+        "use_default_disable_mention_notifications": true,
+        "disable_mention_notifications": false
+    });
+    transport.push(json!({"@type": "updateNewChat", "chat": value}));
+    assert!(wait_until(|| client.chats().first().cloned()).is_some());
+    assert_eq!(
+        client.chats()[0].notification_mode,
+        Some(ChatNotificationMode::Enabled)
+    );
+
+    client.set_chat_notification_mode(42, ChatNotificationMode::Muted);
+    let mute = transport
+        .wait_for_request("setChatNotificationSettings")
+        .expect("для чата должен отправляться запрос настроек уведомлений");
+    let settings = &mute["notification_settings"];
+    assert_eq!(settings["use_default_mute_for"], false);
+    assert_eq!(settings["mute_for"], json!(366 * 24 * 60 * 60 + 1));
+    assert_eq!(settings["use_default_sound"], false);
+    assert_eq!(settings["sound_id"], 0);
+    assert_eq!(settings["show_preview"], false);
+
+    transport.push(json!({
+        "@type": "updateChatNotificationSettings",
+        "chat_id": 42,
+        "notification_settings": {
+            "@type": "chatNotificationSettings",
+            "use_default_mute_for": false,
+            "mute_for": 366 * 24 * 60 * 60 + 1,
+            "use_default_sound": false,
+            "sound_id": 0,
+            "use_default_show_preview": false,
+            "show_preview": false
+        }
+    }));
+    assert!(
+        wait_until(|| {
+            (client.chats()[0].notification_mode == Some(ChatNotificationMode::Muted)).then_some(())
+        })
+        .is_some()
+    );
+
+    client.set_chat_notification_mode(42, ChatNotificationMode::Inherited);
+    let requests = transport.requests_named("setChatNotificationSettings");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1]["notification_settings"]["use_default_mute_for"],
+        true
+    );
+    assert_eq!(requests[1]["notification_settings"]["mute_for"], 0);
+}
+
+#[test]
+fn chat_parsing_keeps_effective_notification_mode_and_sent_message_id() {
+    use crate::json::parse_chat;
+
+    let mut value = chat(42, "Чат", 1);
+    value["last_message"]["id"] = json!(70);
+    value["notification_settings"] = json!({
+        "use_default_mute_for": true,
+        "mute_for": 0
+    });
+    let parsed = parse_chat(&value);
+    assert_eq!(parsed.last_message_id, 70);
+    assert_eq!(
+        parsed.notification_mode,
+        Some(ChatNotificationMode::Inherited)
+    );
+
+    value["last_message"]["sending_state"] = json!({"@type": "messageSendingStatePending"});
+    value["notification_settings"]["use_default_mute_for"] = json!(false);
+    value["notification_settings"]["mute_for"] = json!(0);
+    let parsed = parse_chat(&value);
+    assert_eq!(parsed.last_message_id, 0);
+    assert_eq!(
+        parsed.notification_mode,
+        Some(ChatNotificationMode::Enabled)
+    );
+}
+
+#[test]
+fn chat_parsing_exposes_history_and_group_permissions() {
+    let mut value = chat(-1001234567890, "Группа", 1);
+    value["type"] =
+        json!({"@type": "chatTypeSupergroup", "supergroup_id": 123, "is_channel": false});
+    value["can_be_deleted_only_for_self"] = json!(true);
+    value["can_be_deleted_for_all_users"] = json!(false);
+
+    let parsed = crate::json::parse_chat(&value);
+    assert!(parsed.can_leave);
+    assert!(parsed.can_be_deleted_only_for_self);
+    assert!(!parsed.can_be_deleted_for_all_users);
+
+    value["type"] = json!({"@type": "chatTypePrivate", "user_id": 7});
+    let parsed = crate::json::parse_chat(&value);
+    assert!(!parsed.can_leave);
+}
+
+#[test]
+fn chat_history_actions_use_tdlib_delete_and_leave_requests() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+    let mut chat_value = chat(42, "Чат", 1);
+    chat_value["can_be_deleted_only_for_self"] = json!(true);
+    transport.push(json!({"@type": "updateNewChat", "chat": chat_value}));
+    assert!(wait_until(|| client.chats().first().cloned()).is_some());
+
+    client.delete_chat_history(42, false);
+    let delete = transport
+        .wait_for_request("deleteChatHistory")
+        .expect("очистка истории должна вызывать TDLib");
+    assert_eq!(delete["chat_id"], json!(42));
+    assert_eq!(delete["remove_from_chat_list"], json!(true));
+    assert_eq!(delete["revoke"], json!(false));
+
+    client.delete_chat_history(42, true);
+    assert_eq!(transport.requests_named("deleteChatHistory").len(), 1);
+
+    client.delete_chat_history(999, false);
+    assert_eq!(transport.requests_named("deleteChatHistory").len(), 1);
+
+    let mut editable_chat = chat(43, "Чат для всех", 1);
+    editable_chat["can_be_deleted_for_all_users"] = json!(true);
+    transport.push(json!({"@type": "updateNewChat", "chat": editable_chat}));
+    assert!(wait_until(|| (client.chats().len() == 2).then_some(())).is_some());
+    client.delete_chat_history(43, true);
+    assert!(
+        wait_until(|| { (transport.requests_named("deleteChatHistory").len() == 2).then_some(()) })
+            .is_some()
+    );
+    let delete_for_all = &transport.requests_named("deleteChatHistory")[1];
+    assert_eq!(delete_for_all["chat_id"], json!(43));
+    assert_eq!(delete_for_all["revoke"], json!(true));
+
+    let mut group = chat(-1001234567890, "Группа", 1);
+    group["type"] = json!({"@type": "chatTypeBasicGroup", "basic_group_id": 12});
+    transport.push(json!({"@type": "updateNewChat", "chat": group}));
+    assert!(wait_until(|| (client.chats().len() == 3).then_some(())).is_some());
+    client.leave_chat(-1001234567890);
+    let leave = transport
+        .wait_for_request("leaveChat")
+        .expect("выход из группы должен вызывать TDLib");
+    assert_eq!(leave["chat_id"], json!(-1001234567890_i64));
+
+    client.leave_chat(42);
+    assert_eq!(transport.requests_named("leaveChat").len(), 1);
+}
+
+#[test]
+fn group_creation_uses_selected_contacts_and_returns_created_chat() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+
+    client.create_basic_group_chat(" Новая группа ".to_owned(), vec![9, 7, 9, -1]);
+    let create = transport
+        .wait_for_request("createNewBasicGroupChat")
+        .expect("создание группы должно вызывать TDLib");
+    assert_eq!(create["title"], "Новая группа");
+    assert_eq!(create["user_ids"], json!([7, 9]));
+    assert_eq!(create["message_auto_delete_time"], 0);
+
+    transport.push(json!({
+        "@type": "createdBasicGroupChat",
+        "@extra": create["@extra"].clone(),
+        "chat_id": "-1001234567890",
+        "failed_to_add_members": {"@type": "failedToAddMembers", "failed_to_add_members": []}
+    }));
+    let get_chat = transport
+        .wait_for_request("getChat")
+        .expect("созданную группу нужно загрузить из TDLib");
+    assert_eq!(get_chat["chat_id"], json!(-1001234567890_i64));
+
+    let mut group = chat(-1001234567890, "Новая группа", 1);
+    group["type"] = json!({"@type": "chatTypeBasicGroup", "basic_group_id": 12});
+    transport.push(json!({
+        "@type": "chat",
+        "@extra": get_chat["@extra"].clone(),
+        "id": group["id"].clone(),
+        "title": group["title"].clone(),
+        "type": group["type"].clone(),
+        "positions": group["positions"].clone()
+    }));
+
+    assert!(
+        wait_until(|| { observer.snapshot().created_group_chats.into_iter().next() }).is_some()
+    );
+    assert!(!client.chats().is_empty());
+}
+
+#[test]
+fn group_creation_failure_is_reported_to_the_observer() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+
+    client.create_basic_group_chat("Группа".to_owned(), vec![7]);
+    let request = transport
+        .wait_for_request("createNewBasicGroupChat")
+        .expect("создание группы должно вызывать TDLib");
+    transport.push(json!({
+        "@type": "error",
+        "@extra": request["@extra"].clone(),
+        "code": 400,
+        "message": "USER_NOT_MUTUAL_CONTACT"
+    }));
+
+    let error = wait_until(|| observer.snapshot().errors.into_iter().next())
+        .expect("ошибка создания группы должна попасть в Swift observer");
+    assert!(error.contains("Не удалось создать группу"));
+    assert!(error.contains("USER_NOT_MUTUAL_CONTACT"));
+}
+
+#[test]
+fn chat_refresh_without_last_message_preserves_cached_message_id() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+    let mut initial = chat(42, "Чат", 1);
+    initial["last_message"]["id"] = json!(70);
+    transport.push(json!({"@type": "updateNewChat", "chat": initial}));
+    assert!(wait_until(|| client.chats().first().cloned()).is_some());
+
+    let mut refreshed = chat(42, "Чат", 2);
+    refreshed["last_message"] = Value::Null;
+    transport.push(json!({"@type": "updateNewChat", "chat": refreshed}));
+    assert!(wait_until(|| (client.chats()[0].order == 2).then_some(())).is_some());
+
+    assert_eq!(client.chats()[0].last_message_id, 70);
+}
+
+#[test]
+fn new_media_message_updates_last_message_id_and_preview() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+    transport.push(json!({"@type": "updateNewChat", "chat": chat(42, "Чат", 1)}));
+    assert!(wait_until(|| client.chats().first().cloned()).is_some());
+
+    let mut video_message = message(71, 42, "", false);
+    video_message["content"] = json!({
+        "@type": "messageVideo",
+        "video": {"file_name": "clip.mp4"},
+        "caption": {"@type": "formattedText", "text": ""}
+    });
+    transport.push(json!({"@type": "updateNewMessage", "message": video_message}));
+
+    assert!(wait_until(|| (client.chats()[0].last_message_id == 71).then_some(())).is_some());
+    assert_eq!(client.chats()[0].last_message.as_deref(), Some("🎬 Видео"));
+}
+
+#[test]
+fn list_actions_mark_chat_unread_and_read_latest_message() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+    let mut value = chat(42, "Чат", 1);
+    value["last_message"]["id"] = json!(70);
+    transport.push(json!({"@type": "updateNewChat", "chat": value}));
+    assert!(wait_until(|| client.chats().first().cloned()).is_some());
+    assert_eq!(client.chats()[0].last_message_id, 70);
+
+    client.set_chat_marked_as_unread(42, true);
+    let mark = transport
+        .wait_for_request("toggleChatIsMarkedAsUnread")
+        .expect("должен отправляться запрос отметки непрочитанного");
+    assert_eq!(mark["chat_id"], 42);
+    assert_eq!(mark["is_marked_as_unread"], true);
+    transport.push(json!({
+        "@type": "updateChatIsMarkedAsUnread",
+        "chat_id": 42,
+        "is_marked_as_unread": true
+    }));
+    assert!(wait_until(|| client.chats()[0].is_marked_as_unread.then_some(())).is_some());
+
+    client.read_chat_from_list(42);
+    let read = transport
+        .wait_for_request("viewMessages")
+        .expect("из списка должен отправляться viewMessages");
+    assert_eq!(read["message_ids"], json!([70]));
+    assert_eq!(read["source"]["@type"], "messageSourceChatList");
+    assert_eq!(read["force_read"], true);
+    let requests = transport.requests_named("toggleChatIsMarkedAsUnread");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1]["is_marked_as_unread"], false);
+}
+
+#[test]
+fn manual_unread_mark_is_independent_from_message_count() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+    let mut value = chat(42, "Чат", 1);
+    value["unread_count"] = json!(0);
+    transport.push(json!({"@type": "updateNewChat", "chat": value}));
+    assert!(wait_until(|| client.chats().first().cloned()).is_some());
+
+    client.set_chat_marked_as_unread(42, true);
+    assert!(
+        transport
+            .wait_for_request("toggleChatIsMarkedAsUnread")
+            .is_some()
+    );
+    transport.push(json!({
+        "@type": "updateChatIsMarkedAsUnread",
+        "chat_id": 42,
+        "is_marked_as_unread": true
+    }));
+
+    assert!(wait_until(|| client.chats()[0].is_marked_as_unread.then_some(())).is_some());
+    assert_eq!(client.chats()[0].unread_count, 0);
+}
+
+#[test]
+fn list_read_fetches_history_when_last_message_is_not_cached() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+    transport.push(json!({"@type": "updateNewChat", "chat": chat(42, "Чат", 1)}));
+    assert!(wait_until(|| client.chats().first().cloned()).is_some());
+
+    client.read_chat_from_list(42);
+    let history = transport
+        .wait_for_request("getChatHistory")
+        .expect("последнее сообщение должно быть найдено через историю");
+    transport.push(json!({
+        "@type": "messages",
+        "@extra": history["@extra"].clone(),
+        "total_count": 1,
+        "messages": [message(71, 42, "Последнее", false)]
+    }));
+    let read = transport
+        .wait_for_request("viewMessages")
+        .expect("после чтения истории должен отправиться viewMessages");
+    assert_eq!(read["message_ids"], json!([71]));
+    assert_eq!(read["source"]["@type"], "messageSourceChatList");
+    assert_eq!(read["force_read"], true);
+}
+
+#[test]
+fn list_read_does_not_consume_the_chat_history_pagination() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+    transport.push(json!({"@type": "updateNewChat", "chat": chat(42, "Чат", 1)}));
+    assert!(wait_until(|| client.chats().first().cloned()).is_some());
+
+    client.read_chat_from_list(42);
+    let read_history = transport.wait_for_request("getChatHistory").unwrap();
+    transport.push(json!({
+        "@type": "messages",
+        "@extra": read_history["@extra"].clone(),
+        "total_count": 1,
+        "messages": [message(71, 42, "Последнее", false)]
+    }));
+    assert!(transport.wait_for_request("viewMessages").is_some());
+
+    client.load_history(42, 0, 71);
+    let history_requests = transport.requests_named("getChatHistory");
+    assert_eq!(history_requests.len(), 2);
+    let pagination = &history_requests[1];
+    assert_eq!(pagination["from_message_id"], 71);
+}
+
+#[test]
+fn opening_marked_chat_clears_manual_unread_state() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+    let mut value = chat(42, "Чат", 1);
+    value["is_marked_as_unread"] = json!(true);
+    transport.push(json!({"@type": "updateNewChat", "chat": value}));
+    assert!(wait_until(|| client.chats().first().cloned()).is_some());
+
+    client.open_chat(42, 0);
+    let request = transport
+        .wait_for_request("toggleChatIsMarkedAsUnread")
+        .expect("открытие чата должно убрать отметку непрочитанного");
+    assert_eq!(request["is_marked_as_unread"], false);
 }
 
 #[test]

@@ -37,9 +37,9 @@ use transport::JsonTransport;
 uniffi::setup_scaffolding!();
 
 pub use model::{
-    AuthState as TelegramAuthState, ChatInfo as TelegramChat, ClientConfig as TelegramConfig,
-    ClientObserver as TelegramClientObserver, MessageInfo as TelegramMessage,
-    TopicInfo as TelegramTopic, UserInfo as TelegramUser,
+    AuthState as TelegramAuthState, ChatInfo as TelegramChat, ChatNotificationMode,
+    ClientConfig as TelegramConfig, ClientObserver as TelegramClientObserver,
+    MessageInfo as TelegramMessage, TopicInfo as TelegramTopic, UserInfo as TelegramUser,
 };
 
 /// Транспорт-заглушка для сборки без TDLib. В iOS-сборке используется
@@ -137,6 +137,26 @@ impl TelegramClient {
         self.inner.set_chat_pinned(chat_id, is_pinned, archived);
     }
 
+    pub fn set_chat_notification_mode(&self, chat_id: i64, mode: ChatNotificationMode) {
+        self.inner.set_chat_notification_mode(chat_id, mode);
+    }
+
+    pub fn set_chat_marked_as_unread(&self, chat_id: i64, marked: bool) {
+        self.inner.set_chat_marked_as_unread(chat_id, marked);
+    }
+
+    pub fn delete_chat_history(&self, chat_id: i64, revoke: bool) {
+        self.inner.delete_chat_history(chat_id, revoke);
+    }
+
+    pub fn leave_chat(&self, chat_id: i64) {
+        self.inner.leave_chat(chat_id);
+    }
+
+    pub fn read_chat_from_list(&self, chat_id: i64) {
+        self.inner.read_chat_from_list(chat_id);
+    }
+
     /// Список топиков форум-группы (сначала закреплённые).
     pub fn topics(&self, chat_id: i64) -> Vec<TopicInfo> {
         self.inner.topics(chat_id)
@@ -177,6 +197,10 @@ impl TelegramClient {
 
     pub fn create_private_chat(&self, user_id: i64) {
         self.inner.create_private_chat(user_id);
+    }
+
+    pub fn create_basic_group_chat(&self, title: String, user_ids: Vec<i64>) {
+        self.inner.create_basic_group_chat(title, user_ids);
     }
 
     pub fn search_public_chat(&self, username: String) {

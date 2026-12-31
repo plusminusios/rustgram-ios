@@ -28,7 +28,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var searchResults: [MessageInfo] = []
     @Published private(set) var publicSearchResults: [ChatInfo] = []
     @Published private(set) var isSearchingPublicChats = false
-    @Published private(set) var createdPrivateChat: ChatInfo?
+    @Published private(set) var createdChat: ChatInfo?
+    @Published private(set) var createdGroupChat: ChatInfo?
     @Published private(set) var pinnedMessage: MessageInfo?
     @Published private(set) var gifts: [GiftInfo] = []
     @Published private(set) var receivedGifts: [ReceivedGiftInfo] = []
@@ -201,7 +202,7 @@ final class AppModel: ObservableObject {
             contacts = []
             publicSearchResults = []
             isSearchingPublicChats = false
-            createdPrivateChat = nil
+            createdChat = nil
             me = nil
             activeChat = nil
             activeTopic = nil
@@ -221,7 +222,9 @@ final class AppModel: ObservableObject {
         publicSearchResults = client.publicSearchResults()
         isSearchingPublicChats = client.isSearchingPublicChats()
         if let activeChat {
-            self.activeChat = chats.first { $0.id == activeChat.id } ?? activeChat
+            self.activeChat = chats.first { $0.id == activeChat.id }
+                ?? publicSearchResults.first { $0.id == activeChat.id }
+                ?? activeChat
         }
     }
 
@@ -788,6 +791,26 @@ final class AppModel: ObservableObject {
         client.setChatPinned(chatId: chat.id, isPinned: isPinned, archived: chat.isArchived)
     }
 
+    func setChatNotificationMode(_ chat: ChatInfo, mode: ChatNotificationMode) {
+        client.setChatNotificationMode(chatId: chat.id, mode: mode)
+    }
+
+    func deleteChatHistory(_ chat: ChatInfo, revoke: Bool) {
+        client.deleteChatHistory(chatId: chat.id, revoke: revoke)
+    }
+
+    func leaveChat(_ chat: ChatInfo) {
+        client.leaveChat(chatId: chat.id)
+    }
+
+    func toggleChatRead(_ chat: ChatInfo) {
+        if chat.unreadCount > 0 || chat.isMarkedAsUnread {
+            client.readChatFromList(chatId: chat.id)
+        } else {
+            client.setChatMarkedAsUnread(chatId: chat.id, marked: true)
+        }
+    }
+
     var mainChats: [ChatInfo] {
         chats.filter { !$0.isArchived && $0.order != 0 }
     }
@@ -812,8 +835,13 @@ final class AppModel: ObservableObject {
     }
 
     func openPrivateChat(userId: Int64) {
-        createdPrivateChat = nil
+        createdChat = nil
         client.createPrivateChat(userId: userId)
+    }
+
+    func createBasicGroupChat(title: String, userIds: [Int64]) {
+        createdGroupChat = nil
+        client.createBasicGroupChat(title: title, userIds: userIds)
     }
 
     func searchPublicChats(query: String) {
@@ -822,8 +850,12 @@ final class AppModel: ObservableObject {
         isSearchingPublicChats = client.isSearchingPublicChats()
     }
 
-    fileprivate func applyPrivateChatCreated(_ chat: ChatInfo) {
-        createdPrivateChat = chat
+    fileprivate func applyChatCreated(_ chat: ChatInfo) {
+        createdChat = chat
+    }
+
+    fileprivate func applyGroupChatCreated(_ chat: ChatInfo) {
+        createdGroupChat = chat
     }
 
     func sendGift(giftId: Int64, userId: Int64) {
@@ -1035,6 +1067,7 @@ private enum ClientEvent {
     case authorization(AuthState, String)
     case chats
     case privateChatCreated(ChatInfo)
+    case groupChatCreated(ChatInfo)
     case messages(Int64)
     case topics(Int64)
     case error(String)
@@ -1071,6 +1104,10 @@ private final class WeakClientObserver: ClientObserver, @unchecked Sendable {
         deliver(.privateChatCreated(chat))
     }
 
+    func onGroupChatCreated(chat: ChatInfo) {
+        deliver(.groupChatCreated(chat))
+    }
+
     func onMessagesChanged(chatId: Int64) {
         deliver(.messages(chatId))
     }
@@ -1100,7 +1137,9 @@ private final class WeakClientObserver: ClientObserver, @unchecked Sendable {
             case .chats:
                 target.applyChatsChanged()
             case let .privateChatCreated(chat):
-                target.applyPrivateChatCreated(chat)
+                target.applyChatCreated(chat)
+            case let .groupChatCreated(chat):
+                target.applyGroupChatCreated(chat)
             case let .messages(chatId):
                 target.applyMessagesChanged(chatId)
             case let .topics(chatId):

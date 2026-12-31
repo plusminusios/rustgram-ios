@@ -12,8 +12,8 @@ use serde_json::{Map, Value, json};
 
 use crate::json as j;
 use crate::model::{
-    AuthState, ChatInfo, ClientConfig, ClientObserver, GiftInfo, MessageInfo, MessageKind,
-    ReceivedGiftInfo, TopicInfo, UserInfo,
+    AuthState, ChatInfo, ChatNotificationMode, ClientConfig, ClientObserver, GiftInfo, MessageInfo,
+    MessageKind, ReceivedGiftInfo, TopicInfo, UserInfo,
 };
 use crate::plugin::PluginManager;
 use crate::transport::JsonTransport;
@@ -50,6 +50,7 @@ struct State {
     last_handled_auth: Option<AuthState>,
     hint: String,
     chats: HashMap<i64, ChatInfo>,
+    chat_notification_settings: HashMap<i64, Map<String, Value>>,
     messages: HashMap<ConversationId, Vec<MessageInfo>>,
     history: HashMap<ConversationId, HistoryState>,
     topics: HashMap<i64, Vec<TopicInfo>>,
@@ -82,6 +83,9 @@ enum Pending {
         topic_id: i32,
         mark_read: bool,
     },
+    ReadChatFromList {
+        chat_id: i64,
+    },
     GetForumTopics {
         chat_id: i64,
     },
@@ -101,6 +105,8 @@ enum Pending {
     },
     GetContacts,
     CreatePrivateChat,
+    CreateBasicGroupChat,
+    GetCreatedChat,
     SearchPublicChats {
         generation: u64,
     },
@@ -274,6 +280,30 @@ impl ClientInner {
                     }
                 }
             }
+            Some(Pending::GetCreatedChat) => {
+                if kind == "chat" {
+                    let Some(chat_id) = j::get_i64(&value, "id").filter(|id| *id != 0) else {
+                        return;
+                    };
+                    if self.apply_chat(&value) {
+                        self.observer.on_chats_changed();
+                    }
+                    if let Some(chat) = self.state.lock().unwrap().chats.get(&chat_id).cloned() {
+                        self.observer.on_group_chat_created(chat);
+                    }
+                }
+            }
+            Some(Pending::CreateBasicGroupChat) => {
+                if kind == "createdBasicGroupChat"
+                    && let Some(chat_id) = j::get_i64(&value, "chat_id").filter(|id| *id != 0)
+                {
+                    self.send_request(
+                        "getChat",
+                        Map::from_iter([("chat_id".to_owned(), int53_value(chat_id))]),
+                        Pending::GetCreatedChat,
+                    );
+                }
+            }
             Some(Pending::SearchPublicChats { generation }) => {
                 let missing = {
                     let mut state = self.state.lock().unwrap();
@@ -320,6 +350,15 @@ impl ClientInner {
                         && !state.chats.contains_key(&chat_id)
                     {
                         let chat = j::parse_chat(&value);
+                        if let Some(settings) = value
+                            .get("notification_settings")
+                            .and_then(Value::as_object)
+                            && chat.notification_mode.is_some()
+                        {
+                            state
+                                .chat_notification_settings
+                                .insert(chat_id, settings.clone());
+                        }
                         let photo_file_id = (chat.photo_file_id > 0 && chat.photo_path.is_none())
                             .then_some(chat.photo_file_id);
                         state.public_search_chats.insert(chat_id, chat);
@@ -391,6 +430,21 @@ impl ClientInner {
                 self.observer.on_messages_changed(chat_id);
                 if mark_read {
                     self.mark_chat_read(chat_id, topic_id);
+                }
+            }
+            Some(Pending::ReadChatFromList { chat_id }) => {
+                if let Some(message_id) = value
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .and_then(|messages| {
+                        messages
+                            .iter()
+                            .map(|message| j::sent_message_id(Some(message)))
+                            .max()
+                    })
+                    .filter(|id| *id > 0)
+                {
+                    self.read_latest_from_list(chat_id, message_id);
                 }
             }
             Some(Pending::GetForumTopics { chat_id }) => {
@@ -665,6 +719,11 @@ impl ClientInner {
                 self.observer.on_chats_changed();
                 return;
             }
+            Some(Pending::CreateBasicGroupChat | Pending::GetCreatedChat) => {
+                self.observer
+                    .on_error(format!("Не удалось создать группу: {message}"));
+                return;
+            }
             Some(Pending::GetPinnedMessage { chat_id }) if code == 404 => {
                 if let Ok(mut state) = self.state.lock() {
                     state.pinned_messages.remove(&chat_id);
@@ -791,18 +850,24 @@ impl ClientInner {
                     };
                     let preview = message.get("content").and_then(j::message_preview);
                     if let Some(chat_id) = self.apply_message(message, old_id) {
-                        if matches!(kind, "updateNewMessage" | "updateMessageSendSucceeded")
-                            && let Some(preview) = preview
-                        {
-                            self.mutate_chat(chat_id, |chat| {
-                                if chat.last_message.as_deref() == Some(preview.as_str()) {
-                                    false
-                                } else {
+                        if matches!(kind, "updateNewMessage" | "updateMessageSendSucceeded") {
+                            let changed = self.mutate_chat(chat_id, |chat| {
+                                let mut changed = false;
+                                if let Some(preview) = preview
+                                    && chat.last_message.as_deref() != Some(preview.as_str())
+                                {
                                     chat.last_message = Some(preview);
-                                    true
+                                    changed = true;
                                 }
+                                if j::sent_message_id(Some(message)) > chat.last_message_id {
+                                    chat.last_message_id = j::sent_message_id(Some(message));
+                                    changed = true;
+                                }
+                                changed
                             });
-                            self.observer.on_chats_changed();
+                            if changed {
+                                self.observer.on_chats_changed();
+                            }
                         }
                         self.observer.on_messages_changed(chat_id);
                     }
@@ -936,8 +1001,9 @@ impl ClientInner {
             }
             "updateChatLastMessage" => {
                 if let Some(chat_id) = j::get_i64(value, "chat_id") {
-                    let preview = value
-                        .get("last_message")
+                    let last_message = value.get("last_message");
+                    let last_message_id = j::sent_message_id(last_message);
+                    let preview = last_message
                         .filter(|message| j::type_of(message) == "message")
                         .and_then(|message| message.get("content"))
                         .and_then(j::message_preview);
@@ -946,6 +1012,10 @@ impl ClientInner {
                         let mut changed = false;
                         if chat.last_message != preview {
                             chat.last_message = preview;
+                            changed = true;
+                        }
+                        if chat.last_message_id != last_message_id {
+                            chat.last_message_id = last_message_id;
                             changed = true;
                         }
                         if let Some(order) = positions.and_then(j::chat_order)
@@ -1076,6 +1146,49 @@ impl ClientInner {
                             true
                         }
                     }) {
+                        self.observer.on_chats_changed();
+                    }
+                }
+            }
+            "updateChatIsMarkedAsUnread" => {
+                if let (Some(chat_id), Some(marked)) = (
+                    j::get_i64(value, "chat_id"),
+                    value.get("is_marked_as_unread").and_then(Value::as_bool),
+                ) && self.mutate_chat(chat_id, |chat| {
+                    let changed = chat.is_marked_as_unread != marked;
+                    chat.is_marked_as_unread = marked;
+                    changed
+                }) {
+                    self.observer.on_chats_changed();
+                }
+            }
+            "updateChatNotificationSettings" => {
+                if let (Some(chat_id), Some(settings)) = (
+                    j::get_i64(value, "chat_id"),
+                    value.get("notification_settings"),
+                ) && let (Some(mode), Some(settings)) =
+                    (j::chat_notification_mode(settings), settings.as_object())
+                {
+                    let changed = {
+                        let mut state = self.state.lock().unwrap();
+                        state
+                            .chat_notification_settings
+                            .insert(chat_id, settings.clone());
+                        let State {
+                            chats,
+                            public_search_chats,
+                            ..
+                        } = &mut *state;
+                        chats
+                            .get_mut(&chat_id)
+                            .or_else(|| public_search_chats.get_mut(&chat_id))
+                            .is_some_and(|chat| {
+                                let changed = chat.notification_mode != Some(mode);
+                                chat.notification_mode = Some(mode);
+                                changed
+                            })
+                    };
+                    if changed {
                         self.observer.on_chats_changed();
                     }
                 }
@@ -1343,6 +1456,13 @@ impl ClientInner {
         let changed = {
             let mut state = self.state.lock().unwrap();
             let mut fresh = fresh;
+            if let Some(settings) = chat.get("notification_settings").and_then(Value::as_object)
+                && fresh.notification_mode.is_some()
+            {
+                state
+                    .chat_notification_settings
+                    .insert(fresh.id, settings.clone());
+            }
             // Присутствие собеседника личного чата — из кеша пользователей.
             if fresh.user_id > 0 {
                 match state.users.get(&fresh.user_id) {
@@ -1360,6 +1480,9 @@ impl ClientInner {
                     if merged.last_message.is_none() {
                         merged.last_message = saved.last_message.clone();
                     }
+                    if j::sent_message_id(chat.get("last_message")) == 0 {
+                        merged.last_message_id = saved.last_message_id;
+                    }
                     if merged.photo_path.is_none() {
                         merged.photo_path = saved.photo_path.clone();
                     }
@@ -1372,6 +1495,7 @@ impl ClientInner {
                     if merged.presence.is_empty() {
                         merged.presence = saved.presence.clone();
                     }
+                    merged.notification_mode = merged.notification_mode.or(saved.notification_mode);
                     let needs_download = merged.photo_file_id != 0 && merged.photo_path.is_none();
                     let photo_file_id = merged.photo_file_id;
                     let changed = *saved != merged;
@@ -1653,6 +1777,33 @@ impl ClientInner {
                 ("force".to_owned(), json!(false)),
             ]),
             Pending::CreatePrivateChat,
+        );
+    }
+
+    pub(crate) fn create_basic_group_chat(&self, title: String, user_ids: Vec<i64>) {
+        if !self.is_ready() {
+            return;
+        }
+        let title = title.trim();
+        if title.is_empty() || title.chars().count() > 128 {
+            return;
+        }
+        let mut user_ids: Vec<i64> = user_ids
+            .into_iter()
+            .filter(|id| *id > 0)
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .collect();
+        user_ids.sort_unstable();
+        user_ids.truncate(199);
+        self.send_request(
+            "createNewBasicGroupChat",
+            Map::from_iter([
+                ("user_ids".to_owned(), json!(user_ids)),
+                ("title".to_owned(), json!(title)),
+                ("message_auto_delete_time".to_owned(), json!(0)),
+            ]),
+            Pending::CreateBasicGroupChat,
         );
     }
 
@@ -2119,9 +2270,163 @@ impl ClientInner {
         );
     }
 
+    pub(crate) fn set_chat_notification_mode(&self, chat_id: i64, mode: ChatNotificationMode) {
+        if !self.is_ready() || chat_id == 0 {
+            return;
+        }
+        let Some(mut settings) = self
+            .state
+            .lock()
+            .unwrap()
+            .chat_notification_settings
+            .get(&chat_id)
+            .cloned()
+        else {
+            return;
+        };
+        settings.insert(
+            "use_default_mute_for".to_owned(),
+            json!(mode == ChatNotificationMode::Inherited),
+        );
+        // TDLib treats durations beyond 366 days as an indefinite mute.
+        const INDEFINITE_MUTE_SECONDS: i32 = 366 * 24 * 60 * 60 + 1;
+        settings.insert(
+            "mute_for".to_owned(),
+            json!(if mode == ChatNotificationMode::Muted {
+                INDEFINITE_MUTE_SECONDS
+            } else {
+                0
+            }),
+        );
+        self.send_request(
+            "setChatNotificationSettings",
+            Map::from_iter([
+                ("chat_id".to_owned(), int53_value(chat_id)),
+                ("notification_settings".to_owned(), Value::Object(settings)),
+            ]),
+            Pending::Ignore,
+        );
+    }
+
+    pub(crate) fn set_chat_marked_as_unread(&self, chat_id: i64, marked: bool) {
+        if !self.is_ready() || chat_id == 0 {
+            return;
+        }
+        self.send_request(
+            "toggleChatIsMarkedAsUnread",
+            Map::from_iter([
+                ("chat_id".to_owned(), int53_value(chat_id)),
+                ("is_marked_as_unread".to_owned(), json!(marked)),
+            ]),
+            Pending::Ignore,
+        );
+    }
+
+    pub(crate) fn delete_chat_history(&self, chat_id: i64, revoke: bool) {
+        if !self.is_ready() || chat_id == 0 {
+            return;
+        }
+        let can_delete = {
+            let state = self.state.lock().unwrap();
+            state
+                .chats
+                .get(&chat_id)
+                .or_else(|| state.public_search_chats.get(&chat_id))
+                .is_some_and(|chat| {
+                    if revoke {
+                        chat.can_be_deleted_for_all_users
+                    } else {
+                        chat.can_be_deleted_only_for_self || chat.can_be_deleted_for_all_users
+                    }
+                })
+        };
+        if !can_delete {
+            return;
+        }
+        self.send_request(
+            "deleteChatHistory",
+            Map::from_iter([
+                ("chat_id".to_owned(), int53_value(chat_id)),
+                ("remove_from_chat_list".to_owned(), json!(true)),
+                ("revoke".to_owned(), json!(revoke)),
+            ]),
+            Pending::Ignore,
+        );
+    }
+
+    pub(crate) fn leave_chat(&self, chat_id: i64) {
+        if !self.is_ready() || chat_id == 0 {
+            return;
+        }
+        let can_leave = self
+            .state
+            .lock()
+            .unwrap()
+            .chats
+            .get(&chat_id)
+            .is_some_and(|chat| chat.can_leave);
+        if !can_leave {
+            return;
+        }
+        self.send_request(
+            "leaveChat",
+            Map::from_iter([("chat_id".to_owned(), int53_value(chat_id))]),
+            Pending::Ignore,
+        );
+    }
+
+    pub(crate) fn read_chat_from_list(&self, chat_id: i64) {
+        if !self.is_ready() || chat_id == 0 {
+            return;
+        }
+        let Some(chat) = self.state.lock().unwrap().chats.get(&chat_id).cloned() else {
+            return;
+        };
+        if chat.unread_count > 0 {
+            if chat.last_message_id > 0 {
+                self.read_latest_from_list(chat_id, chat.last_message_id);
+            } else {
+                // Последнее сообщение может ещё отправляться. Запросим историю,
+                // чтобы отметить уже доставленные сообщения.
+                self.send_request(
+                    "getChatHistory",
+                    Map::from_iter([
+                        ("chat_id".to_owned(), int53_value(chat_id)),
+                        ("from_message_id".to_owned(), json!(0)),
+                        ("offset".to_owned(), json!(0)),
+                        ("limit".to_owned(), json!(40)),
+                        ("only_local".to_owned(), json!(false)),
+                    ]),
+                    Pending::ReadChatFromList { chat_id },
+                );
+            }
+        }
+        if chat.is_marked_as_unread {
+            self.set_chat_marked_as_unread(chat_id, false);
+        }
+    }
+
+    fn read_latest_from_list(&self, chat_id: i64, message_id: i64) {
+        self.read_messages(
+            chat_id,
+            vec![json!(message_id)],
+            json!({"@type": "messageSourceChatList"}),
+        );
+    }
+
     pub(crate) fn open_chat(&self, chat_id: i64, topic_id: i32) {
         if !self.is_ready() {
             return;
+        }
+        let was_marked = self
+            .state
+            .lock()
+            .unwrap()
+            .chats
+            .get(&chat_id)
+            .is_some_and(|chat| chat.is_marked_as_unread);
+        if was_marked {
+            self.set_chat_marked_as_unread(chat_id, false);
         }
         // Сразу гасим бейдж, не дожидаясь updateChatReadInbox.
         if self.mutate_chat(chat_id, |chat| {
@@ -2235,13 +2540,22 @@ impl ClientInner {
                     messages
                         .iter()
                         .rev()
-                        .filter(|message| !message.is_outgoing && message.id > 0)
+                        .filter(|message| {
+                            !message.is_outgoing
+                                && message.id > 0
+                                && !message.is_pending
+                                && !message.is_failed
+                        })
                         .take(100)
                         .map(|message| json!(message.id))
                         .collect()
                 })
                 .unwrap_or_default()
         };
+        self.read_messages(chat_id, ids, message_source(topic_id));
+    }
+
+    fn read_messages(&self, chat_id: i64, ids: Vec<Value>, source: Value) {
         if ids.is_empty() {
             return;
         }
@@ -2250,8 +2564,7 @@ impl ClientInner {
             Map::from_iter([
                 ("chat_id".to_owned(), int53_value(chat_id)),
                 ("message_ids".to_owned(), Value::Array(ids)),
-                // source обязателен; для топика своя вариация MessageSource.
-                ("source".to_owned(), message_source(topic_id)),
+                ("source".to_owned(), source),
                 ("force_read".to_owned(), json!(true)),
             ]),
             Pending::Ignore,

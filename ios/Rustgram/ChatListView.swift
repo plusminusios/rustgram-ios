@@ -65,8 +65,20 @@ struct ChatListView: View {
                     emptyState
                 } else {
                     ForEach(filteredChats, id: \.id) { chat in
+                        let isUnread = chat.unreadCount > 0 || chat.isMarkedAsUnread
                         NavigationLink(value: chat) {
                             ChatRow(chat: chat)
+                        }
+                        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                            Button {
+                                model.toggleChatRead(chat)
+                            } label: {
+                                Label(
+                                    isUnread ? "Прочитано" : "Непрочитанное",
+                                    systemImage: isUnread ? "envelope.open" : "envelope.badge"
+                                )
+                            }
+                            .tint(appearance.palette.accent)
                         }
                         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                             Button {
@@ -79,7 +91,7 @@ struct ChatListView: View {
                             }
                             .tint(appearance.palette.accent)
                         }
-                        .listRowBackground(RustgramConversationRowBackground(isUnread: chat.unreadCount > 0))
+                        .listRowBackground(RustgramConversationRowBackground(isUnread: isUnread))
                         .listRowSeparator(.visible)
                         .listRowSeparatorTint(appearance.palette.accent.opacity(0.20))
                     }
@@ -207,7 +219,7 @@ private struct ChatRow: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 4) {
                     Text(chat.title)
-                        .font(.system(.body, design: appearance.typeDesign).weight(chat.unreadCount > 0 ? .semibold : .regular))
+                        .font(.system(.body, design: appearance.typeDesign).weight(chat.unreadCount > 0 || chat.isMarkedAsUnread ? .semibold : .regular))
                         .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
                     if chat.isChannel {
                         Image(systemName: "megaphone.fill")
@@ -220,6 +232,12 @@ private struct ChatRow: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .accessibilityLabel("Форум")
+                    }
+                    if chat.notificationMode == .muted {
+                        Image(systemName: "bell.slash.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("Уведомления выключены")
                     }
                     Spacer(minLength: 6)
                     if chat.isPinned {
@@ -240,6 +258,11 @@ private struct ChatRow: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if chat.unreadCount > 0 {
                         RustgramUnreadBadge(count: chat.unreadCount)
+                    } else if chat.isMarkedAsUnread {
+                        Circle()
+                            .fill(appearance.palette.accent)
+                            .frame(width: 10, height: 10)
+                            .accessibilityLabel("Отмечен как непрочитанный")
                     }
                 }
             }

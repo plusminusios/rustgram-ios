@@ -21,6 +21,7 @@ pub const RG_EVENT_MESSAGES: i32 = 2;
 pub const RG_EVENT_ERROR: i32 = 3;
 pub const RG_EVENT_TOPICS: i32 = 4;
 pub const RG_EVENT_PRIVATE_CHAT_CREATED: i32 = 5;
+pub const RG_EVENT_CHAT_CREATED: i32 = 6;
 
 /// `context` — непрозрачный указатель, который вернёт Rust в callback.
 /// `payload` — нуль-терминированная UTF-8 JSON-строка, валидная только
@@ -62,6 +63,13 @@ impl ClientObserver for CallbackObserver {
 
     fn on_chats_changed(&self) {
         self.emit(RG_EVENT_CHATS, "{}");
+    }
+
+    fn on_group_chat_created(&self, chat: ChatInfo) {
+        self.emit(
+            RG_EVENT_CHAT_CREATED,
+            &json!({"chat_id": chat.id, "user_id": chat.user_id}).to_string(),
+        );
     }
 
     fn on_private_chat_created(&self, chat: ChatInfo) {
@@ -147,13 +155,23 @@ fn chat_json(chat: &ChatInfo) -> Value {
         "id": chat.id,
         "title": chat.title,
         "last_message": chat.last_message,
+        "last_message_id": chat.last_message_id,
         "unread_count": chat.unread_count,
+        "is_marked_as_unread": chat.is_marked_as_unread,
+        "notification_mode": chat.notification_mode.map(|mode| match mode {
+            crate::model::ChatNotificationMode::Inherited => "inherited",
+            crate::model::ChatNotificationMode::Enabled => "enabled",
+            crate::model::ChatNotificationMode::Muted => "muted",
+        }),
         "order": chat.order,
         "is_channel": chat.is_channel,
         "is_forum": chat.is_forum,
+        "can_leave": chat.can_leave,
         "photo_path": chat.photo_path,
         "photo_file_id": chat.photo_file_id,
         "last_read_outbox_message_id": chat.last_read_outbox_message_id,
+        "can_be_deleted_only_for_self": chat.can_be_deleted_only_for_self,
+        "can_be_deleted_for_all_users": chat.can_be_deleted_for_all_users,
     })
 }
 
@@ -360,6 +378,55 @@ pub unsafe extern "C" fn rg_client_open_chat(client: *mut RgClient, chat_id: i64
     if let Some(client) = unsafe { client.as_ref() } {
         client.inner.open_chat(chat_id, 0);
     }
+}
+
+/// # Safety
+/// `client` должен быть валидным указателем.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rg_client_delete_chat_history(
+    client: *mut RgClient,
+    chat_id: i64,
+    revoke: bool,
+) {
+    if let Some(client) = unsafe { client.as_ref() } {
+        client.inner.delete_chat_history(chat_id, revoke);
+    }
+}
+
+/// # Safety
+/// `client` должен быть валидным указателем.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rg_client_leave_chat(client: *mut RgClient, chat_id: i64) {
+    if let Some(client) = unsafe { client.as_ref() } {
+        client.inner.leave_chat(chat_id);
+    }
+}
+
+/// # Safety
+/// `client` должен быть валидным указателем, а `user_ids` — массивом
+/// из `user_count` идентификаторов.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rg_client_create_basic_group_chat(
+    client: *mut RgClient,
+    title: *const c_char,
+    user_ids: *const i64,
+    user_count: usize,
+) {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return;
+    };
+    if user_count > 0 && user_ids.is_null() {
+        return;
+    }
+    let user_ids = if user_count == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: caller promises an array with at least user_count entries.
+        unsafe { std::slice::from_raw_parts(user_ids, user_count) }.to_vec()
+    };
+    client
+        .inner
+        .create_basic_group_chat(read_string(title), user_ids);
 }
 
 /// # Safety
