@@ -175,6 +175,7 @@ fn message_json(message: &MessageInfo) -> Value {
         "is_outgoing": message.is_outgoing,
         "is_pending": message.is_pending,
         "is_failed": message.is_failed,
+        "is_pinned": message.is_pinned,
         "reply_to_message_id": message.reply_to_message_id,
         "reply_preview": message.reply_preview,
         "is_edited": message.is_edited,

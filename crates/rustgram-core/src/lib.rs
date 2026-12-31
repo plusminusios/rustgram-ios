@@ -313,6 +313,11 @@ impl TelegramClient {
         self.inner.toggle_reaction(chat_id, message_id, emoji);
     }
 
+    pub fn set_message_pinned(&self, chat_id: i64, message_id: i64, is_pinned: bool) {
+        self.inner
+            .set_message_pinned(chat_id, message_id, is_pinned);
+    }
+
     pub fn send_voice(&self, chat_id: i64, topic_id: i32, path: String, duration: i64) {
         self.inner.send_voice(chat_id, topic_id, path, duration);
     }

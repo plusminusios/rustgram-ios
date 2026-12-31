@@ -259,6 +259,7 @@ pub struct MessageInfo {
     pub is_outgoing: bool,
     pub is_pending: bool,
     pub is_failed: bool,
+    pub is_pinned: bool,
     /// TDLib разрешает повторить эту неудачную отправку.
     pub can_retry: bool,
     /// ID сообщения, на которое ответили; 0 если нет.

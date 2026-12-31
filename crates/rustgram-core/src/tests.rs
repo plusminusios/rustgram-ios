@@ -904,6 +904,79 @@ fn pinning_uses_the_selected_chat_list_and_applies_unpin_updates() {
 }
 
 #[test]
+fn pinning_message_matches_tdlib_schema_and_applies_updates() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+    transport.push(json!({"@type": "updateNewChat", "chat": chat(42, "Чат", 1)}));
+    assert!(wait_until(|| (!client.chats().is_empty()).then_some(())).is_some());
+
+    transport.push(json!({
+        "@type": "updateNewMessage",
+        "message": message(71, 42, "Закреплённое сообщение", false)
+    }));
+    assert!(
+        wait_until(|| {
+            client
+                .messages(42, 0, 10)
+                .iter()
+                .find(|message| message.id == 71)
+                .cloned()
+        })
+        .is_some()
+    );
+
+    client.set_message_pinned(42, 71, true);
+    let pin = transport
+        .wait_for_request("pinChatMessage")
+        .expect("pinChatMessage должен использовать схему TDLib");
+    assert_eq!(pin["chat_id"], json!(42));
+    assert_eq!(pin["message_id"], json!(71));
+    assert_eq!(pin["disable_notification"], json!(false));
+    assert_eq!(pin["only_for_self"], json!(false));
+
+    transport.push(json!({
+        "@type": "updateMessageIsPinned",
+        "chat_id": 42,
+        "message_id": 71,
+        "is_pinned": true
+    }));
+    assert!(
+        wait_until(|| {
+            client
+                .messages(42, 0, 10)
+                .iter()
+                .find(|message| message.id == 71 && message.is_pinned)
+                .cloned()
+        })
+        .is_some()
+    );
+
+    client.set_message_pinned(42, 71, false);
+    let unpin = transport
+        .wait_for_request("unpinChatMessage")
+        .expect("unpinChatMessage должен отправляться при откреплении");
+    assert_eq!(unpin["chat_id"], json!(42));
+    assert_eq!(unpin["message_id"], json!(71));
+
+    transport.push(json!({
+        "@type": "updateMessageIsPinned",
+        "chat_id": 42,
+        "message_id": 71,
+        "is_pinned": false
+    }));
+    assert!(
+        wait_until(|| {
+            client
+                .messages(42, 0, 10)
+                .iter()
+                .find(|message| message.id == 71 && !message.is_pinned)
+                .cloned()
+        })
+        .is_some()
+    );
+}
+
+#[test]
 fn archived_chat_payload_preserves_archive_position() {
     let (client, transport, observer) = setup();
     complete_login(&transport, &observer);

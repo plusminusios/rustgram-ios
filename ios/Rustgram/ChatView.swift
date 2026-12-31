@@ -191,6 +191,14 @@ struct ChatView: View {
                                         } label: {
                                             Label("Переслать", systemImage: "arrowshape.turn.up.right")
                                         }
+                                        Button {
+                                            model.setMessagePinned(message, isPinned: !message.isPinned)
+                                        } label: {
+                                            Label(
+                                                message.isPinned ? "Открепить сообщение" : "Закрепить сообщение",
+                                                systemImage: message.isPinned ? "pin.slash" : "pin"
+                                            )
+                                        }
                                     }
                                     if message.isOutgoing && message.kind == .text {
                                         Button { model.beginEdit(message) } label: {
@@ -595,6 +603,12 @@ private struct MessageBubble: View {
                 }
 
                 bubble
+
+                if message.isPinned {
+                    Label("Закреплено", systemImage: "pin.fill")
+                        .font(.caption2)
+                        .foregroundStyle(appearance.palette.accent)
+                }
 
                 if !message.reactions.isEmpty {
                     // Перенос реакций на новую строку: длинные цепочки

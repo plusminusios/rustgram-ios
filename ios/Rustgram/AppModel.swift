@@ -490,6 +490,11 @@ final class AppModel: ObservableObject {
         client.toggleReaction(chatId: chat.id, messageId: message.id, emoji: emoji)
     }
 
+    func setMessagePinned(_ message: MessageInfo, isPinned: Bool) {
+        guard let chat = activeChat, message.id > 0 else { return }
+        client.setMessagePinned(chatId: chat.id, messageId: message.id, isPinned: isPinned)
+    }
+
     func searchMessages() {
         guard let chat = activeChat else { return }
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)

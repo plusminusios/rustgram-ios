@@ -816,6 +816,7 @@ pub fn parse_message(
         is_outgoing: get_bool(value, "is_outgoing"),
         is_pending: sending_state == "messageSendingStatePending",
         is_failed: sending_state == "messageSendingStateFailed",
+        is_pinned: get_bool(value, "is_pinned"),
         can_retry,
         reply_to_message_id,
         reply_preview,

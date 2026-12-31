@@ -753,6 +753,33 @@ impl ClientInner {
                     );
                 }
             }
+            "updateMessageIsPinned" => {
+                if let (Some(chat_id), Some(message_id)) = (
+                    j::get_i64(value, "chat_id"),
+                    j::get_i64(value, "message_id"),
+                ) {
+                    let is_pinned = j::get_bool(value, "is_pinned");
+                    let changed = {
+                        let mut state = self.state.lock().unwrap();
+                        state
+                            .messages
+                            .values_mut()
+                            .flatten()
+                            .find(|message| message.chat_id == chat_id && message.id == message_id)
+                            .is_some_and(|message| {
+                                if message.is_pinned == is_pinned {
+                                    false
+                                } else {
+                                    message.is_pinned = is_pinned;
+                                    true
+                                }
+                            })
+                    };
+                    if changed {
+                        self.observer.on_messages_changed(chat_id);
+                    }
+                }
+            }
             "updateNewMessage" | "updateMessageSendSucceeded" => {
                 if let Some(message) = value.get("message") {
                     // `updateMessageSendSucceeded` приходит после ответа на sendMessage
@@ -1906,6 +1933,33 @@ impl ClientInner {
         self.send_request(method, params, Pending::Ignore);
     }
 
+    pub(crate) fn set_message_pinned(&self, chat_id: i64, message_id: i64, is_pinned: bool) {
+        if !self.is_ready() || chat_id == 0 || message_id <= 0 {
+            return;
+        }
+        if is_pinned {
+            self.send_request(
+                "pinChatMessage",
+                Map::from_iter([
+                    ("chat_id".to_owned(), int53_value(chat_id)),
+                    ("message_id".to_owned(), json!(message_id)),
+                    ("disable_notification".to_owned(), json!(false)),
+                    ("only_for_self".to_owned(), json!(false)),
+                ]),
+                Pending::Ignore,
+            );
+        } else {
+            self.send_request(
+                "unpinChatMessage",
+                Map::from_iter([
+                    ("chat_id".to_owned(), int53_value(chat_id)),
+                    ("message_id".to_owned(), json!(message_id)),
+                ]),
+                Pending::Ignore,
+            );
+        }
+    }
+
     pub(crate) fn send_voice(&self, chat_id: i64, topic_id: i32, path: String, duration: i64) {
         if !self.is_ready() {
             return;
@@ -2235,6 +2289,7 @@ impl ClientInner {
             is_outgoing: true,
             is_pending: true,
             is_failed: false,
+            is_pinned: false,
             can_retry: false,
             reply_to_message_id,
             reply_preview: None,
