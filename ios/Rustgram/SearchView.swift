@@ -3,14 +3,21 @@ import SwiftUI
 struct SearchView: View {
     @ObservedObject var model: AppModel
     @State private var query = ""
+    @State private var isDebouncing = false
 
     private var localResults: [ChatInfo] {
         let value = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return [] }
-        return model.chats.filter {
-            $0.title.localizedCaseInsensitiveContains(value)
-                || ($0.lastMessage?.localizedCaseInsensitiveContains(value) ?? false)
+        return model.chats.filter { chat in
+            chat.order != 0 && (chat.title.localizedCaseInsensitiveContains(value)
+                || (chat.lastMessage?.localizedCaseInsensitiveContains(value) ?? false))
         }
+    }
+
+    private var publicResults: [ChatInfo] {
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
+        let localIds = Set(localResults.map(\.id))
+        return model.publicSearchResults.filter { !localIds.contains($0.id) }
     }
 
     var body: some View {
@@ -28,15 +35,35 @@ struct SearchView: View {
                 }
             }
 
-            if let result = model.searchResultChat,
-               !localResults.contains(where: { $0.id == result.id }) {
+            if !publicResults.isEmpty {
                 Section("Глобальный поиск") {
-                    NavigationLink {
-                        destination(result)
-                    } label: {
-                        searchRow(result)
+                    ForEach(publicResults, id: \.id) { result in
+                        NavigationLink {
+                            destination(result)
+                        } label: {
+                            searchRow(result)
+                        }
+                        .listRowBackground(Color(.systemBackground))
                     }
-                    .listRowBackground(Color(.systemBackground))
+                }
+            }
+
+            if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if model.isSearchingPublicChats {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Ищем чаты")
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                } else if !isDebouncing && localResults.isEmpty && publicResults.isEmpty {
+                    Text("Ничего не найдено")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
                 }
             }
 
@@ -46,7 +73,7 @@ struct SearchView: View {
                         .font(.system(size: 36))
                         .foregroundStyle(.secondary)
                     Text("Поиск").font(.headline)
-                    Text("Найдите чат или введите точный @username.")
+                    Text("Найдите чат, канал или пользователя по имени или @username.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -61,14 +88,27 @@ struct SearchView: View {
         .listStyle(.plain)
         .navigationTitle("Поиск")
         .searchable(text: $query, prompt: "Чаты и @username")
-        .onSubmit(of: .search) {
-            let value = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            if value.hasPrefix("@") || !value.contains(" ") {
-                model.searchPublicChat(username: value)
+        .task(id: query) { [query] in
+            model.searchPublicChats(query: "")
+            guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                isDebouncing = false
+                return
+            }
+            isDebouncing = true
+            do {
+                try await Task.sleep(nanoseconds: 350_000_000)
+                try Task.checkCancellation()
+                isDebouncing = false
+                model.searchPublicChats(query: query)
+            } catch is CancellationError {
+                return
+            } catch {
+                return
             }
         }
         .scrollContentBackground(.hidden)
         .background(Color(.systemGroupedBackground))
+        .rustgramNavigationSurface()
     }
 
     @ViewBuilder

@@ -41,6 +41,8 @@ struct ChatView: View {
     @State private var isLoadingAttachment = false
     @State private var historyArmed = false
     @State private var showProfile = false
+    @State private var forwardingMessage: MessageInfo?
+    @State private var showForwardSheet = false
     @Environment(\.rustgramAppearance) private var appearance
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -182,9 +184,22 @@ struct ChatView: View {
                                     } label: {
                                         Label("Копировать", systemImage: "doc.on.doc")
                                     }
+                                    if message.id > 0 {
+                                        Button {
+                                            forwardingMessage = message
+                                            showForwardSheet = true
+                                        } label: {
+                                            Label("Переслать", systemImage: "arrowshape.turn.up.right")
+                                        }
+                                    }
                                     if message.isOutgoing && message.kind == .text {
                                         Button { model.beginEdit(message) } label: {
                                             Label("Изменить", systemImage: "pencil")
+                                        }
+                                    }
+                                    if message.isFailed && message.canRetry {
+                                        Button { model.resendMessage(message) } label: {
+                                            Label("Повторить отправку", systemImage: "arrow.clockwise")
                                         }
                                     }
                                     Menu("Реакция") {
@@ -314,6 +329,11 @@ struct ChatView: View {
         .sheet(isPresented: $showProfile) {
             NavigationStack {
                 ChatProfileView(model: model, chat: model.activeChat ?? chat)
+            }
+        }
+        .sheet(isPresented: $showForwardSheet, onDismiss: { forwardingMessage = nil }) {
+            if let forwardingMessage {
+                ForwardMessageView(model: model, message: forwardingMessage)
             }
         }
         .onDisappear { model.closeChat() }
@@ -884,6 +904,58 @@ private struct MessageBubble: View {
     private static func duration(_ seconds: Int64) -> String {
         let total = max(0, seconds)
         return String(format: "%d:%02d", total / 60, total % 60)
+    }
+}
+
+private struct ForwardMessageView: View {
+    @ObservedObject var model: AppModel
+    let message: MessageInfo
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.rustgramAppearance) private var appearance
+    @State private var query = ""
+
+    private var destinations: [ChatInfo] {
+        let filter = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return model.chats.filter { chat in
+            chat.order != 0 && chat.id != message.chatId
+                && (filter.isEmpty || chat.title.localizedCaseInsensitiveContains(filter))
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List(destinations, id: \.id) { chat in
+                Button {
+                    model.forwardMessage(message, toChatId: chat.id)
+                    dismiss()
+                } label: {
+                    HStack(spacing: 12) {
+                        Avatar(title: chat.title, photoPath: chat.photoPath, size: 42)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(chat.title)
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Text(chat.isChannel ? "Канал" : (chat.isForum ? "Форум" : "Чат"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .listRowBackground(appearance.palette.surface)
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(RustgramBackdrop())
+            .navigationTitle("Переслать в")
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $query, prompt: "Чаты")
+            .rustgramNavigationSurface()
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Отмена") { dismiss() }
+                }
+            }
+        }
     }
 }
 

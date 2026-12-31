@@ -3,37 +3,40 @@ import SwiftUI
 struct ContactsView: View {
     @ObservedObject var model: AppModel
     var embeddedInTab: Bool = false
-    var onOpenChat: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @State private var username = ""
+    @State private var requestedUserId: Int64?
+    @State private var openedChat: ChatInfo?
+    @State private var showsChat = false
+    @State private var query = ""
+
+    private var filteredContacts: [UserInfo] {
+        let filter = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !filter.isEmpty else { return model.contacts }
+        return model.contacts.filter { user in
+            "\(user.firstName) \(user.lastName)".localizedCaseInsensitiveContains(filter)
+                || "@\(user.username)".localizedCaseInsensitiveContains(filter)
+                || user.phoneNumber.contains(filter)
+        }
+    }
 
     var body: some View {
         List {
-            Section("Найти по username") {
-                let layout = dynamicTypeSize.isAccessibilitySize
-                    ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout())
-                layout {
-                    TextField("@username", text: $username)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    Button("Найти") {
-                        let value = username.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !value.isEmpty else { return }
-                        model.searchPublicChat(username: value)
-                    }
-                }
+            NavigationLink {
+                SearchView(model: model)
+            } label: {
+                Label("Глобальный поиск", systemImage: "magnifyingglass")
             }
 
             Section("Контакты") {
-                if model.contacts.isEmpty {
-                    Text("Контакты не загружены")
+                if filteredContacts.isEmpty {
+                    Text(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                         ? "Нет контактов для отображения" : "Ничего не найдено")
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(model.contacts, id: \.id) { user in
+                    ForEach(filteredContacts, id: \.id) { user in
                         Button {
+                            requestedUserId = user.id
                             model.openPrivateChat(userId: user.id)
-                            if let onOpenChat { onOpenChat() } else if !embeddedInTab { dismiss() }
                         } label: {
                             HStack(spacing: 12) {
                                 Avatar(title: "\(user.firstName) \(user.lastName)", photoPath: user.photoPath, size: 40)
@@ -55,12 +58,25 @@ struct ContactsView: View {
         .scrollContentBackground(.hidden)
         .background(RustgramBackdrop())
         .navigationTitle("Новый чат")
+        .searchable(text: $query, prompt: "Имя, username или телефон")
+        .navigationDestination(isPresented: $showsChat) {
+            if let openedChat { ChatView(model: model, chat: openedChat) }
+        }
         .rustgramNavigationSurface()
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button("Закрыть") { dismiss() }
+            if !embeddedInTab {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Закрыть") { dismiss() }
+                }
             }
         }
-        .onAppear { model.loadContacts() }
+        .task { model.loadContacts() }
+        .refreshable { model.loadContacts() }
+        .onReceive(model.$createdPrivateChat) { chat in
+            guard let chat, chat.userId == requestedUserId else { return }
+            requestedUserId = nil
+            openedChat = chat
+            showsChat = true
+        }
     }
 }

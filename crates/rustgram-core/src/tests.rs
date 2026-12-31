@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::TelegramClient;
-use crate::model::{AuthState, ClientConfig, ClientObserver, MessageKind};
+use crate::model::{AuthState, ChatInfo, ClientConfig, ClientObserver, MessageKind};
 use crate::transport::JsonTransport;
 
 struct ScriptedTransport {
@@ -84,6 +84,7 @@ impl JsonTransport for ScriptedTransport {
 struct ObserverState {
     auth: Vec<AuthState>,
     chats_changed: usize,
+    created_private_chats: Vec<ChatInfo>,
     messages_changed: Vec<i64>,
     topics_changed: Vec<i64>,
     errors: Vec<String>,
@@ -112,6 +113,10 @@ impl ClientObserver for RecordingObserver {
 
     fn on_chats_changed(&self) {
         self.state.lock().unwrap().chats_changed += 1;
+    }
+
+    fn on_private_chat_created(&self, chat: ChatInfo) {
+        self.state.lock().unwrap().created_private_chats.push(chat);
     }
 
     fn on_messages_changed(&self, chat_id: i64) {
@@ -738,6 +743,21 @@ fn chat_updates_apply_position_preview_and_read_state() {
     );
 
     transport.push(json!({
+        "@type": "updateChatPosition",
+        "chat_id": -1001234567890_i64,
+        "position": {
+            "@type": "chatPosition",
+            "list": {"@type": "chatListMain"},
+            "order": "0",
+            "is_pinned": false
+        }
+    }));
+    assert!(
+        wait_until(|| (client.chats()[0].order == 0).then_some(())).is_some(),
+        "order=0 должен удалить чат из основного списка"
+    );
+
+    transport.push(json!({
         "@type": "updateChatReadInbox",
         "chat_id": -1001234567890_i64,
         "unread_count": 0
@@ -834,6 +854,53 @@ fn archive_position_updates_visibility_and_chat_moves_with_add_chat_to_list() {
     assert_eq!(requests[1]["chat_id"], json!(-1001234567890_i64));
     assert_eq!(requests[1]["chat_list"]["@type"], "chatListMain");
     assert!(transport.requests_named("removeChatFromList").is_empty());
+}
+
+#[test]
+fn pinning_uses_the_selected_chat_list_and_applies_unpin_updates() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+
+    client.set_chat_pinned(-1001234567890, true, false);
+    let requests = transport.requests_named("toggleChatIsPinned");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["chat_list"]["@type"], "chatListMain");
+    assert_eq!(requests[0]["chat_id"], json!(-1001234567890_i64));
+    assert_eq!(requests[0]["is_pinned"], true);
+
+    client.set_chat_pinned(-1001234567890, true, true);
+    let requests = transport.requests_named("toggleChatIsPinned");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1]["chat_list"]["@type"], "chatListArchive");
+
+    let mut archived = chat(-1001234567890, "Архивный чат", 0);
+    archived["positions"] = json!([{
+        "@type": "chatPosition",
+        "list": {"@type": "chatListArchive"},
+        "order": "42",
+        "is_pinned": true
+    }]);
+    transport.push(json!({"@type": "updateNewChat", "chat": archived}));
+    assert!(
+        wait_until(|| client
+            .chats()
+            .first()
+            .filter(|chat| chat.is_pinned)
+            .cloned())
+        .is_some()
+    );
+
+    transport.push(json!({
+        "@type": "updateChatPosition",
+        "chat_id": -1001234567890_i64,
+        "position": {
+            "@type": "chatPosition",
+            "list": {"@type": "chatListArchive"},
+            "order": "42",
+            "is_pinned": false
+        }
+    }));
+    assert!(wait_until(|| (!client.chats()[0].is_pinned).then_some(())).is_some());
 }
 
 #[test]
@@ -938,6 +1005,79 @@ fn failed_send_removes_only_the_failed_local_message() {
             .iter()
             .any(|e| e.contains("отправить"))
     );
+}
+
+#[test]
+fn failed_send_update_removes_pending_message_and_reports_tdlib_error() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+    transport.push(json!({"@type": "updateNewChat", "chat": chat(42, "Чат", 1)}));
+    assert!(wait_until(|| (!client.chats().is_empty()).then_some(())).is_some());
+    client.send_message(42, 0, "Проверка".to_owned(), 0);
+    let pending = wait_until(|| {
+        client
+            .messages(42, 0, 10)
+            .into_iter()
+            .find(|message| message.is_pending)
+    })
+    .unwrap();
+    transport.push(json!({
+        "@type": "updateMessageSendFailed",
+        "old_message_id": pending.id,
+        "error": {"@type": "error", "code": 429, "message": "Too Many Requests"},
+        "message": {
+            "@type": "message",
+            "id": 71,
+            "chat_id": 42,
+            "sender_id": {"@type": "messageSenderUser", "user_id": 7},
+            "date": 1700000000,
+            "is_outgoing": true,
+            "sending_state": {"@type": "messageSendingStateFailed", "can_retry": true},
+            "content": {"@type": "messageText", "text": {"text": "Проверка"}}
+        }
+    }));
+    let failed = wait_until(|| {
+        client
+            .messages(42, 0, 10)
+            .into_iter()
+            .find(|message| message.id == 71 && message.is_failed && message.can_retry)
+    })
+    .expect("неудачное сообщение должно остаться доступным для повтора");
+    assert!(
+        wait_until(|| observer
+            .snapshot()
+            .errors
+            .iter()
+            .any(|error| error.contains("Too Many Requests"))
+            .then_some(()))
+        .is_some()
+    );
+    client.resend_message(42, failed.id);
+    let resend = transport
+        .wait_for_request("resendMessages")
+        .expect("повторная отправка должна использовать resendMessages");
+    assert_eq!(resend["chat_id"], 42);
+    assert_eq!(resend["message_ids"], json!([71]));
+    assert_eq!(resend["quote"], Value::Null);
+    assert_eq!(resend["paid_message_star_count"], 0);
+}
+
+#[test]
+fn forwarding_messages_matches_tdlib_schema_and_filters_local_ids() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+
+    client.forward_messages(84, 12, 42, vec![-1, 71, 0, 72]);
+    let request = transport
+        .wait_for_request("forwardMessages")
+        .expect("forwardMessages должен быть отправлен");
+    assert_eq!(request["chat_id"], 84);
+    assert_eq!(request["topic_id"]["@type"], "messageTopicForum");
+    assert_eq!(request["topic_id"]["forum_topic_id"], 12);
+    assert_eq!(request["from_chat_id"], 42);
+    assert_eq!(request["message_ids"], json!([71, 72]));
+    assert_eq!(request["send_copy"], false);
+    assert_eq!(request["remove_caption"], false);
 }
 
 #[test]
@@ -1225,6 +1365,46 @@ fn photo_message_exposes_media_metadata() {
 }
 
 #[test]
+fn archived_position_wins_over_zero_order_main_position() {
+    let value = json!({
+        "@type": "chat",
+        "id": -1001234567890_i64,
+        "title": "Архивный чат",
+        "type": {"@type": "chatTypeBasicGroup", "basic_group_id": 123},
+        "positions": [
+            {
+                "@type": "chatPosition",
+                "list": {"@type": "chatListMain"},
+                "order": "0",
+                "is_pinned": false
+            },
+            {
+                "@type": "chatPosition",
+                "list": {"@type": "chatListArchive"},
+                "order": "42",
+                "is_pinned": true
+            }
+        ]
+    });
+    let parsed = crate::json::parse_chat(&value);
+    assert_eq!(parsed.order, 42);
+    assert!(parsed.is_archived);
+    assert!(parsed.is_pinned);
+}
+
+#[test]
+fn zero_order_archive_position_is_not_archived() {
+    let mut value = chat(-1001234567890, "Чат", 0);
+    value["positions"] = json!([{
+        "@type": "chatPosition",
+        "list": {"@type": "chatListArchive"},
+        "order": "0",
+        "is_pinned": false
+    }]);
+    assert!(!crate::json::parse_chat(&value).is_archived);
+}
+
+#[test]
 fn media_without_local_file_is_downloaded_and_update_file_sets_path() {
     let (client, transport, observer) = setup();
     complete_login(&transport, &observer);
@@ -1439,6 +1619,20 @@ fn profile_exposes_phone_and_downloads_avatar() {
     assert_eq!(me.photo_file_id, 77);
     assert!(me.photo_path.is_none());
 
+    let full = transport.wait_for_request("getUserFullInfo").unwrap();
+    transport.push(json!({
+        "@type": "userFullInfo", "@extra": full["@extra"],
+        "bio": {"@type": "formattedText", "text": "О себе", "entities": []}
+    }));
+    assert!(wait_until(|| client.me().filter(|me| me.bio == "О себе")).is_some());
+    transport.push(json!({
+        "@type": "updateUser",
+        "user": {"@type": "user", "id": 7, "first_name": "Анна", "phone_number": "+79991234567",
+            "profile_photo": {"big": {"id": 77, "local": {"path": ""}}}}
+    }));
+    let me = wait_until(|| client.me().filter(|me| me.first_name == "Анна")).unwrap();
+    assert_eq!(me.bio, "О себе");
+
     let download = transport
         .wait_for_request("downloadFile")
         .expect("аватар должен скачиваться");
@@ -1470,6 +1664,94 @@ fn profile_exposes_phone_and_downloads_avatar() {
     assert!(
         wait_until(|| { (transport.requests_named("getMe").len() > before).then_some(()) })
             .is_some()
+    );
+}
+
+#[test]
+fn contacts_resolve_numeric_user_ids_and_open_the_returned_chat() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+    transport.push(json!({"@type": "updateUser", "user": {
+        "@type": "user", "id": 42, "first_name": "Анна"
+    }}));
+    client.load_contacts();
+    let request = transport.wait_for_request("getContacts").unwrap();
+    transport.push(json!({"@type": "users", "@extra": request["@extra"], "user_ids": [43, 42]}));
+    let user = transport.wait_for_request("getUser").unwrap();
+    assert_eq!(user["user_id"], 43);
+    transport
+        .push(json!({"@type": "user", "@extra": user["@extra"], "id": 43, "first_name": "Борис"}));
+    let contacts = wait_until(|| {
+        let contacts = client.contacts();
+        (contacts.len() == 2).then_some(contacts)
+    })
+    .unwrap();
+    assert_eq!(
+        contacts.iter().map(|user| user.id).collect::<Vec<_>>(),
+        [43, 42]
+    );
+    assert_eq!(transport.requests_named("getUser").len(), 1);
+
+    client.create_private_chat(43);
+    let request = transport.wait_for_request("createPrivateChat").unwrap();
+    assert_eq!(request["user_id"], 43);
+    assert_eq!(request["force"], false);
+    assert!(observer.snapshot().created_private_chats.is_empty());
+    transport.push(
+        json!({"@type": "chat", "@extra": request["@extra"], "id": 43,
+        "title": "Борис", "type": {"@type": "chatTypePrivate", "user_id": 43}, "positions": []}),
+    );
+    let opened =
+        wait_until(|| observer.snapshot().created_private_chats.into_iter().next()).unwrap();
+    assert_eq!(opened.user_id, 43);
+    assert_eq!(opened.order, 0);
+}
+
+#[test]
+fn public_search_resolves_chats_and_ignores_outdated_replies() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+    client.search_public_chats("old".to_owned());
+    assert!(client.is_searching_public_chats());
+    client.search_public_chats(" @example ".to_owned());
+    let requests = transport.requests_named("searchPublicChats");
+    assert_eq!(requests[1]["query"], "example");
+    transport.push(json!({"@type": "chats", "@extra": requests[0]["@extra"], "chat_ids": [55]}));
+    transport.push(json!({"@type": "chats", "@extra": requests[1]["@extra"], "chat_ids": [42]}));
+    let lookup = transport.wait_for_request("getChat").unwrap();
+    assert_eq!(lookup["chat_id"], 42);
+    transport.push(
+        json!({"@type": "chat", "@extra": lookup["@extra"], "id": 42,
+        "title": "Example", "positions": []}),
+    );
+    let result = wait_until(|| client.public_search_results().into_iter().next()).unwrap();
+    assert_eq!(result.id, 42);
+    assert_eq!(result.order, 0);
+    assert!(client.chats().iter().all(|chat| chat.id != result.id));
+    assert!(!client.is_searching_public_chats());
+    client.search_public_chats(String::new());
+    assert!(client.public_search_results().is_empty());
+}
+
+#[test]
+fn message_content_update_fetches_and_applies_updated_message() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+    transport.push(json!({"@type": "updateNewMessage", "message": message(21, 42, "До", false)}));
+    transport.push(json!({"@type": "updateMessageContent", "chat_id": 42,
+        "message_id": 21, "new_content": {"@type": "messageText", "text": {"text": "После"}}}));
+    let lookup = transport.wait_for_request("getMessage").unwrap();
+    assert_eq!(lookup["chat_id"], 42);
+    assert_eq!(lookup["message_id"], 21);
+    let mut updated = message(21, 42, "После", false);
+    updated["@extra"] = lookup["@extra"].clone();
+    transport.push(updated);
+    assert!(
+        wait_until(|| client
+            .messages(42, 0, 1)
+            .pop()
+            .filter(|msg| msg.text == "После"))
+        .is_some()
     );
 }
 

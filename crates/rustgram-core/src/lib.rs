@@ -133,6 +133,10 @@ impl TelegramClient {
         self.inner.set_chat_archived(chat_id, archived);
     }
 
+    pub fn set_chat_pinned(&self, chat_id: i64, is_pinned: bool, archived: bool) {
+        self.inner.set_chat_pinned(chat_id, is_pinned, archived);
+    }
+
     /// Список топиков форум-группы (сначала закреплённые).
     pub fn topics(&self, chat_id: i64) -> Vec<TopicInfo> {
         self.inner.topics(chat_id)
@@ -177,6 +181,18 @@ impl TelegramClient {
 
     pub fn search_public_chat(&self, username: String) {
         self.inner.search_public_chat(username);
+    }
+
+    pub fn search_public_chats(&self, query: String) {
+        self.inner.search_public_chats(query);
+    }
+
+    pub fn public_search_results(&self) -> Vec<ChatInfo> {
+        self.inner.public_search_results()
+    }
+
+    pub fn is_searching_public_chats(&self) -> bool {
+        self.inner.is_searching_public_chats()
     }
 
     pub fn gifts(&self) -> Vec<GiftInfo> {
@@ -276,6 +292,10 @@ impl TelegramClient {
 
     pub fn delete_messages(&self, chat_id: i64, message_ids: Vec<i64>, revoke: bool) {
         self.inner.delete_messages(chat_id, message_ids, revoke);
+    }
+
+    pub fn resend_message(&self, chat_id: i64, message_id: i64) {
+        self.inner.resend_message(chat_id, message_id);
     }
 
     pub fn forward_messages(

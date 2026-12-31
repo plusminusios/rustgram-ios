@@ -7,19 +7,23 @@ struct ChatProfileView: View {
     @Environment(\.rustgramAppearance) private var appearance
     @State private var showGifts = false
 
+    private var currentChat: ChatInfo {
+        model.chats.first { $0.id == chat.id } ?? chat
+    }
+
     var body: some View {
         List {
             Section {
                 VStack(spacing: 12) {
-                    Avatar(title: chat.title, photoPath: chat.photoPath, size: 96)
-                    Text(chat.title)
+                    Avatar(title: currentChat.title, photoPath: currentChat.photoPath, size: 96)
+                    Text(currentChat.title)
                         .font(.system(.title3, design: appearance.typeDesign).bold())
                         .multilineTextAlignment(.center)
-                    if chat.isChannel {
+                    if currentChat.isChannel {
                         Text("Канал")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
-                    } else if chat.isForum {
+                    } else if currentChat.isForum {
                         Text("Форум")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
@@ -36,25 +40,38 @@ struct ChatProfileView: View {
 
             Section {
                 NavigationLink {
-                    GiftsView(model: model, recipientUserId: chat.userId > 0 ? chat.userId : nil)
+                    GiftsView(model: model, recipientUserId: currentChat.userId > 0 ? currentChat.userId : nil)
                 } label: {
                     Label("Подарки", systemImage: "gift")
                 }
-                if chat.userId > 0 {
+                if currentChat.userId > 0 {
                     Button {
-                        model.openPrivateChat(userId: chat.userId)
+                        model.openPrivateChat(userId: currentChat.userId)
                     } label: {
                         Label("Открыть личный чат", systemImage: "message")
                     }
                 }
             }
 
-            Section("Информация") {
-                LabeledContent("ID чата", value: String(chat.id))
-                if chat.userId > 0 {
-                    LabeledContent("ID пользователя", value: String(chat.userId))
+            if currentChat.order != 0 {
+                Section("Действия") {
+                    Button {
+                        model.setChatPinned(currentChat, isPinned: !currentChat.isPinned)
+                    } label: {
+                        Label(
+                            currentChat.isPinned ? "Открепить чат" : "Закрепить чат",
+                            systemImage: currentChat.isPinned ? "pin.slash" : "pin"
+                        )
+                    }
                 }
-                if let last = chat.lastMessage, !last.isEmpty {
+            }
+
+            Section("Информация") {
+                LabeledContent("ID чата", value: String(currentChat.id))
+                if currentChat.userId > 0 {
+                    LabeledContent("ID пользователя", value: String(currentChat.userId))
+                }
+                if let last = currentChat.lastMessage, !last.isEmpty {
                     LabeledContent("Последнее сообщение", value: last)
                 }
             }

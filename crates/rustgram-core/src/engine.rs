@@ -2,7 +2,7 @@
 //! обработка авторизации. Все изменения состояния публикуются в `ClientObserver`.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -59,7 +59,12 @@ struct State {
     /// Результаты последнего поиска сообщений в открытом чате.
     search_results: Vec<MessageInfo>,
     pinned_messages: HashMap<i64, MessageInfo>,
-    contacts: Vec<UserInfo>,
+    contact_ids: Vec<i64>,
+    public_search_generation: u64,
+    public_search_ids: Vec<i64>,
+    public_search_chats: HashMap<i64, ChatInfo>,
+    public_search_pending: HashSet<i64>,
+    public_search_loading: bool,
     gifts: Vec<GiftInfo>,
     received_gifts: Vec<ReceivedGiftInfo>,
 }
@@ -95,6 +100,14 @@ enum Pending {
         chat_id: i64,
     },
     GetContacts,
+    CreatePrivateChat,
+    SearchPublicChats {
+        generation: u64,
+    },
+    GetPublicSearchChat {
+        generation: u64,
+        chat_id: i64,
+    },
     GetMessage {
         chat_id: i64,
     },
@@ -247,6 +260,81 @@ impl ClientInner {
                     self.observer.on_chats_changed();
                 }
             }
+            Some(Pending::CreatePrivateChat) => {
+                if kind == "chat" {
+                    let Some(chat_id) = j::get_i64(&value, "id").filter(|id| *id != 0) else {
+                        return;
+                    };
+                    if self.apply_chat(&value) {
+                        self.observer.on_chats_changed();
+                    }
+                    let chat = self.state.lock().unwrap().chats.get(&chat_id).cloned();
+                    if let Some(chat) = chat {
+                        self.observer.on_private_chat_created(chat);
+                    }
+                }
+            }
+            Some(Pending::SearchPublicChats { generation }) => {
+                let missing = {
+                    let mut state = self.state.lock().unwrap();
+                    if state.public_search_generation != generation {
+                        return;
+                    }
+                    state.public_search_ids = j::id_array(&value, "chat_ids");
+                    state.public_search_chats.clear();
+                    state.public_search_loading = false;
+                    let missing = state
+                        .public_search_ids
+                        .iter()
+                        .copied()
+                        .filter(|id| {
+                            !state.chats.contains_key(id)
+                                && !state.public_search_chats.contains_key(id)
+                        })
+                        .collect::<Vec<_>>();
+                    state.public_search_pending = missing.iter().copied().collect();
+                    missing
+                };
+                for chat_id in missing {
+                    self.send_request(
+                        "getChat",
+                        Map::from_iter([("chat_id".to_owned(), int53_value(chat_id))]),
+                        Pending::GetPublicSearchChat {
+                            generation,
+                            chat_id,
+                        },
+                    );
+                }
+                self.observer.on_chats_changed();
+            }
+            Some(Pending::GetPublicSearchChat {
+                generation,
+                chat_id,
+            }) => {
+                let photo_file_id = if kind == "chat" {
+                    let mut state = self.state.lock().unwrap();
+                    if state.public_search_generation != generation {
+                        return;
+                    }
+                    if j::get_i64(&value, "id") == Some(chat_id)
+                        && !state.chats.contains_key(&chat_id)
+                    {
+                        let chat = j::parse_chat(&value);
+                        let photo_file_id = (chat.photo_file_id > 0 && chat.photo_path.is_none())
+                            .then_some(chat.photo_file_id);
+                        state.public_search_chats.insert(chat_id, chat);
+                        photo_file_id
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(file_id) = photo_file_id {
+                    self.download_file(file_id);
+                }
+                self.finish_public_search_chat(generation, chat_id);
+            }
             Some(Pending::GetChats { archived }) => {
                 if !archived {
                     self.chats_loading.store(false, Ordering::Release);
@@ -371,7 +459,11 @@ impl ClientInner {
             }
             Some(Pending::GetMeFull { user_id }) => {
                 if j::type_of(&value) == "userFullInfo" {
-                    let bio = j::get_str(&value, "bio").unwrap_or("").to_owned();
+                    let bio = value
+                        .get("bio")
+                        .and_then(|bio| j::get_str(bio, "text"))
+                        .unwrap_or("")
+                        .to_owned();
                     let mut changed = false;
                     {
                         let mut state = self.state.lock().unwrap();
@@ -441,17 +533,19 @@ impl ClientInner {
                 }
             }
             Some(Pending::GetContacts) => {
-                let users: Vec<UserInfo> = value
-                    .get("users")
-                    .and_then(Value::as_array)
-                    .map(|items| items.iter().map(j::parse_user).collect())
-                    .unwrap_or_default();
-                let mut state = self.state.lock().unwrap();
-                for user in &users {
-                    state.users.insert(user.id, user.clone());
+                let missing = {
+                    let mut state = self.state.lock().unwrap();
+                    state.contact_ids = j::id_array(&value, "user_ids");
+                    state
+                        .contact_ids
+                        .iter()
+                        .copied()
+                        .filter(|id| !state.users.contains_key(id))
+                        .collect::<Vec<_>>()
+                };
+                for user_id in missing {
+                    self.request_user(user_id);
                 }
-                state.contacts = users;
-                drop(state);
                 self.observer.on_chats_changed();
             }
             Some(Pending::GetMessage { chat_id }) => {
@@ -496,23 +590,8 @@ impl ClientInner {
                 // его личного чата (чат мог появиться раньше самого пользователя).
                 if j::type_of(&value) == "user" {
                     let user = j::parse_user(&value);
-                    let chats_changed = {
-                        let mut state = self.state.lock().unwrap();
-                        state.users.insert(user_id, user.clone());
-                        let mut changed = false;
-                        for chat in state.chats.values_mut() {
-                            if chat.user_id == user_id && chat.presence != user.status {
-                                chat.presence = user.status.clone();
-                                changed = true;
-                            }
-                        }
-                        changed
-                    };
-                    if user.photo_file_id > 0 && user.photo_path.is_none() {
-                        self.download_file(user.photo_file_id);
-                    }
-                    if chats_changed {
-                        self.observer.on_chats_changed();
+                    if user.id == user_id {
+                        self.apply_user(user);
                     }
                 }
             }
@@ -559,7 +638,33 @@ impl ClientInner {
                 }
                 self.archived_chats_loading.store(false, Ordering::Release);
             }
-            Some(Pending::GetChat) if code == 404 => return,
+            Some(Pending::GetChat | Pending::GetUser { .. }) if code == 404 => return,
+            Some(Pending::GetPublicSearchChat {
+                generation,
+                chat_id,
+            }) if code == 404 => {
+                self.finish_public_search_chat(generation, chat_id);
+                return;
+            }
+            Some(
+                Pending::SearchPublicChats { generation }
+                | Pending::GetPublicSearchChat { generation, .. },
+            ) if self.state.lock().unwrap().public_search_generation != generation => return,
+            Some(Pending::GetPublicSearchChat {
+                generation,
+                chat_id,
+            }) => {
+                self.finish_public_search_chat(generation, chat_id);
+                return;
+            }
+            Some(Pending::SearchPublicChats { .. }) => {
+                let mut state = self.state.lock().unwrap();
+                state.public_search_pending.clear();
+                state.public_search_loading = false;
+                drop(state);
+                self.observer.on_chats_changed();
+                return;
+            }
             Some(Pending::GetPinnedMessage { chat_id }) if code == 404 => {
                 if let Ok(mut state) = self.state.lock() {
                     state.pinned_messages.remove(&chat_id);
@@ -628,7 +733,11 @@ impl ClientInner {
                     self.handle_auth_state(state);
                 }
             }
-            "updateMessageEdited" | "updateMessageInteractionInfo" | "updateMessageReaction" => {
+            "updateMessageEdited"
+            | "updateMessageContent"
+            | "updateMessageInteractionInfo"
+            | "updateMessageReaction"
+            | "updateMessageReactions" => {
                 if let (Some(chat_id), Some(message_id)) = (
                     j::get_i64(value, "chat_id"),
                     j::get_i64(value, "message_id"),
@@ -644,7 +753,7 @@ impl ClientInner {
                     );
                 }
             }
-            "updateNewMessage" | "updateMessageSendSucceeded" | "updateMessageContent" => {
+            "updateNewMessage" | "updateMessageSendSucceeded" => {
                 if let Some(message) = value.get("message") {
                     // `updateMessageSendSucceeded` приходит после ответа на sendMessage
                     // и заменяет локальный message_id на настоящий.
@@ -835,22 +944,33 @@ impl ClientInner {
             "updateChatAddedToList" | "updateChatRemovedFromList" => {
                 if let Some(chat_id) = j::get_i64(value, "chat_id") {
                     let chat_list = value.get("chat_list").map(j::type_of);
-                    let is_archived = match (kind, chat_list) {
-                        ("updateChatAddedToList", Some("chatListArchive")) => Some(true),
-                        ("updateChatAddedToList", Some("chatListMain")) => Some(false),
-                        ("updateChatRemovedFromList", Some("chatListArchive")) => Some(false),
-                        _ => None,
-                    };
-                    if let Some(is_archived) = is_archived
-                        && self.mutate_chat(chat_id, |chat| {
-                            if chat.is_archived == is_archived {
-                                false
-                            } else {
-                                chat.is_archived = is_archived;
-                                true
-                            }
-                        })
-                    {
+                    let changed = self.mutate_chat(chat_id, |chat| match (kind, chat_list) {
+                        ("updateChatAddedToList", Some("chatListArchive")) => {
+                            let changed = !chat.is_archived;
+                            chat.is_archived = true;
+                            changed
+                        }
+                        ("updateChatAddedToList", Some("chatListMain")) => {
+                            let changed = chat.is_archived;
+                            chat.is_archived = false;
+                            changed
+                        }
+                        ("updateChatRemovedFromList", Some("chatListArchive"))
+                            if chat.is_archived =>
+                        {
+                            chat.is_archived = false;
+                            chat.order = 0;
+                            true
+                        }
+                        ("updateChatRemovedFromList", Some("chatListMain"))
+                            if !chat.is_archived && chat.order != 0 =>
+                        {
+                            chat.order = 0;
+                            true
+                        }
+                        _ => false,
+                    });
+                    if changed {
                         self.observer.on_chats_changed();
                     }
                 }
@@ -875,6 +995,9 @@ impl ClientInner {
                                     chat.is_archived = false;
                                     changed = true;
                                 }
+                            } else if !chat.is_archived && chat.order != 0 {
+                                chat.order = 0;
+                                changed = true;
                             }
                         }
                         Some("chatListArchive") => {
@@ -896,8 +1019,10 @@ impl ClientInner {
                         }
                         _ => {}
                     }
-                    if position.get("list").map(j::type_of) == Some("chatListMain")
-                        && j::get_i64(position, "order").unwrap_or(0) > 0
+                    if matches!(
+                        position.get("list").map(j::type_of),
+                        Some("chatListMain" | "chatListArchive")
+                    ) && j::get_i64(position, "order").unwrap_or(0) > 0
                     {
                         let pinned = j::get_bool(position, "is_pinned");
                         if chat.is_pinned != pinned {
@@ -929,10 +1054,19 @@ impl ClientInner {
                 }
             }
             "updateMessageSendFailed" => {
-                if let Some(old_id) = j::get_i64(value, "old_message_id")
-                    && let Some((chat_id, _topic_id)) = self.remove_message(old_id)
+                if let (Some(old_id), Some(message)) =
+                    (j::get_i64(value, "old_message_id"), value.get("message"))
                 {
-                    self.observer.on_messages_changed(chat_id);
+                    if let Some(chat_id) = self.apply_message(message, Some(old_id)) {
+                        self.observer.on_messages_changed(chat_id);
+                    }
+                    if let Some(error) = value.get("error") {
+                        let code = j::get_i64(error, "code").unwrap_or(0);
+                        let message = j::get_str(error, "message").unwrap_or("Unknown error");
+                        self.observer.on_error(format!(
+                            "Не удалось отправить сообщение (TDLib {code}): {message}"
+                        ));
+                    }
                 }
             }
             "updateDeleteMessages" => {
@@ -989,6 +1123,25 @@ impl ClientInner {
                                     chats_changed = true;
                                 }
                             }
+                            for chat in state.public_search_chats.values_mut() {
+                                if chat.photo_file_id == file_id
+                                    && chat.photo_path.as_deref() != Some(path.as_str())
+                                {
+                                    chat.photo_path = Some(path.clone());
+                                    chats_changed = true;
+                                }
+                            }
+                            let State {
+                                contact_ids, users, ..
+                            } = &mut *state;
+                            for user in users.values_mut() {
+                                if user.photo_file_id == file_id
+                                    && user.photo_path.as_deref() != Some(&path)
+                                {
+                                    user.photo_path = Some(path.clone());
+                                    chats_changed |= contact_ids.contains(&user.id);
+                                }
+                            }
                         }
                         changed.sort_unstable();
                         changed.dedup();
@@ -1003,28 +1156,7 @@ impl ClientInner {
             }
             "updateUser" => {
                 if let Some(user) = value.get("user") {
-                    let user = j::parse_user(user);
-                    let avatar_to_download = if user.photo_file_id > 0 && user.photo_path.is_none()
-                    {
-                        Some(user.photo_file_id)
-                    } else {
-                        None
-                    };
-                    let profile_changed = {
-                        let mut state = self.state.lock().unwrap();
-                        let profile_changed = state.me.as_ref().is_some_and(|me| me.id == user.id);
-                        if profile_changed {
-                            state.me = Some(user.clone());
-                        }
-                        state.users.insert(user.id, user);
-                        profile_changed
-                    };
-                    if let Some(file_id) = avatar_to_download {
-                        self.download_file(file_id);
-                    }
-                    if profile_changed {
-                        self.observer.on_chats_changed();
-                    }
+                    self.apply_user(j::parse_user(user));
                 }
             }
             "updateUserStatus" => {
@@ -1040,7 +1172,7 @@ impl ClientInner {
                         if let Some(user) = state.users.get_mut(&user_id) {
                             user.status = token.clone();
                         }
-                        let mut changed = false;
+                        let mut changed = state.contact_ids.contains(&user_id);
                         for chat in state.chats.values_mut() {
                             if chat.user_id == user_id && chat.presence != token {
                                 chat.presence = token.clone();
@@ -1235,13 +1367,51 @@ impl ClientInner {
             self.download_file(file_id);
         }
         if let Some(user_id) = user_to_fetch {
-            self.send_request(
-                "getUser",
-                Map::from_iter([("user_id".to_owned(), int53_value(user_id))]),
-                Pending::GetUser { user_id },
-            );
+            self.request_user(user_id);
         }
         changed
+    }
+
+    fn request_user(&self, user_id: i64) {
+        self.send_request(
+            "getUser",
+            Map::from_iter([("user_id".to_owned(), int53_value(user_id))]),
+            Pending::GetUser { user_id },
+        );
+    }
+
+    fn apply_user(&self, user: UserInfo) {
+        if user.id <= 0 {
+            return;
+        }
+        let file_to_download =
+            (user.photo_file_id > 0 && user.photo_path.is_none()).then_some(user.photo_file_id);
+        let changed = {
+            let mut state = self.state.lock().unwrap();
+            let user_id = user.id;
+            let mut changed =
+                state.contact_ids.contains(&user_id) && state.users.get(&user_id) != Some(&user);
+            if let Some(me) = state.me.as_mut().filter(|me| me.id == user_id) {
+                let mut updated = user.clone();
+                updated.bio.clone_from(&me.bio);
+                changed |= *me != updated;
+                *me = updated;
+            }
+            for chat in state.chats.values_mut() {
+                if chat.user_id == user_id && chat.presence != user.status {
+                    chat.presence.clone_from(&user.status);
+                    changed = true;
+                }
+            }
+            state.users.insert(user_id, user);
+            changed
+        };
+        if let Some(file_id) = file_to_download {
+            self.download_file(file_id);
+        }
+        if changed {
+            self.observer.on_chats_changed();
+        }
     }
 
     fn apply_message(&self, message: &Value, old_id: Option<i64>) -> Option<i64> {
@@ -1430,7 +1600,12 @@ impl ClientInner {
     }
 
     pub(crate) fn contacts(&self) -> Vec<UserInfo> {
-        self.state.lock().unwrap().contacts.clone()
+        let state = self.state.lock().unwrap();
+        state
+            .contact_ids
+            .iter()
+            .filter_map(|id| state.users.get(id).cloned())
+            .collect()
     }
 
     pub(crate) fn load_contacts(&self) {
@@ -1448,9 +1623,9 @@ impl ClientInner {
             "createPrivateChat",
             Map::from_iter([
                 ("user_id".to_owned(), json!(user_id)),
-                ("force".to_owned(), json!(true)),
+                ("force".to_owned(), json!(false)),
             ]),
-            Pending::GetChat,
+            Pending::CreatePrivateChat,
         );
     }
 
@@ -1467,6 +1642,67 @@ impl ClientInner {
             Map::from_iter([("username".to_owned(), json!(username))]),
             Pending::GetChat,
         );
+    }
+
+    pub(crate) fn public_search_results(&self) -> Vec<ChatInfo> {
+        let state = self.state.lock().unwrap();
+        state
+            .public_search_ids
+            .iter()
+            .filter_map(|id| {
+                state
+                    .chats
+                    .get(id)
+                    .or_else(|| state.public_search_chats.get(id))
+                    .cloned()
+            })
+            .collect()
+    }
+
+    pub(crate) fn is_searching_public_chats(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.public_search_loading || !state.public_search_pending.is_empty()
+    }
+
+    fn finish_public_search_chat(&self, generation: u64, chat_id: i64) {
+        let changed = {
+            let mut state = self.state.lock().unwrap();
+            if state.public_search_generation != generation {
+                false
+            } else {
+                state.public_search_pending.remove(&chat_id)
+            }
+        };
+        if changed {
+            self.observer.on_chats_changed();
+        }
+    }
+
+    pub(crate) fn search_public_chats(&self, query: String) {
+        if !self.is_ready() {
+            return;
+        }
+        let query = query.trim().trim_start_matches('@').trim();
+        let generation = {
+            let mut state = self.state.lock().unwrap();
+            state.public_search_generation += 1;
+            state.public_search_ids.clear();
+            state.public_search_chats.clear();
+            state.public_search_pending.clear();
+            state.public_search_loading = !query.is_empty();
+            state.public_search_generation
+        };
+        self.observer.on_chats_changed();
+        if !query.is_empty() {
+            self.send_request(
+                "searchPublicChats",
+                Map::from_iter([
+                    ("query".to_owned(), json!(query)),
+                    ("type_filter".to_owned(), Value::Null),
+                ]),
+                Pending::SearchPublicChats { generation },
+            );
+        }
     }
 
     pub(crate) fn gifts(&self) -> Vec<GiftInfo> {
@@ -1807,6 +2043,28 @@ impl ClientInner {
         );
     }
 
+    pub(crate) fn set_chat_pinned(&self, chat_id: i64, is_pinned: bool, archived: bool) {
+        if !self.is_ready() || chat_id == 0 {
+            return;
+        }
+        self.send_request(
+            "toggleChatIsPinned",
+            Map::from_iter([
+                (
+                    "chat_list".to_owned(),
+                    if archived {
+                        json!({"@type": "chatListArchive"})
+                    } else {
+                        j::chat_list_main()
+                    },
+                ),
+                ("chat_id".to_owned(), int53_value(chat_id)),
+                ("is_pinned".to_owned(), json!(is_pinned)),
+            ]),
+            Pending::Ignore,
+        );
+    }
+
     pub(crate) fn open_chat(&self, chat_id: i64, topic_id: i32) {
         if !self.is_ready() {
             return;
@@ -1977,6 +2235,7 @@ impl ClientInner {
             is_outgoing: true,
             is_pending: true,
             is_failed: false,
+            can_retry: false,
             reply_to_message_id,
             reply_preview: None,
             is_edited: false,
@@ -2215,6 +2474,37 @@ impl ClientInner {
         );
     }
 
+    pub(crate) fn resend_message(&self, chat_id: i64, message_id: i64) {
+        if !self.is_ready() || chat_id == 0 || message_id <= 0 {
+            return;
+        }
+        let can_retry =
+            self.state
+                .lock()
+                .unwrap()
+                .messages
+                .iter()
+                .any(|((cached_chat_id, _), messages)| {
+                    *cached_chat_id == chat_id
+                        && messages.iter().any(|message| {
+                            message.id == message_id && message.is_failed && message.can_retry
+                        })
+                });
+        if !can_retry {
+            return;
+        }
+        self.send_request(
+            "resendMessages",
+            Map::from_iter([
+                ("chat_id".to_owned(), int53_value(chat_id)),
+                ("message_ids".to_owned(), json!([message_id])),
+                ("quote".to_owned(), Value::Null),
+                ("paid_message_star_count".to_owned(), json!(0)),
+            ]),
+            Pending::Ignore,
+        );
+    }
+
     pub(crate) fn forward_messages(
         &self,
         to_chat_id: i64,
@@ -2222,7 +2512,7 @@ impl ClientInner {
         from_chat_id: i64,
         message_ids: Vec<i64>,
     ) {
-        if !self.is_ready() || message_ids.is_empty() {
+        if !self.is_ready() || to_chat_id == 0 || from_chat_id == 0 || message_ids.is_empty() {
             return;
         }
         let ids: Vec<Value> = message_ids

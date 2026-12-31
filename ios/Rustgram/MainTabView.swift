@@ -9,9 +9,7 @@ struct MainTabView: View {
     var body: some View {
         TabView(selection: $selectedTab) {
             NavigationStack {
-                ContactsView(model: model, embeddedInTab: true) {
-                    selectedTab = 1
-                }
+                ContactsView(model: model, embeddedInTab: true)
             }
             .tabItem {
                 Label("Контакты", systemImage: selectedTab == 0 ? "person.2.fill" : "person.2")

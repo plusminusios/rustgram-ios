@@ -20,6 +20,7 @@ pub const RG_EVENT_CHATS: i32 = 1;
 pub const RG_EVENT_MESSAGES: i32 = 2;
 pub const RG_EVENT_ERROR: i32 = 3;
 pub const RG_EVENT_TOPICS: i32 = 4;
+pub const RG_EVENT_PRIVATE_CHAT_CREATED: i32 = 5;
 
 /// `context` — непрозрачный указатель, который вернёт Rust в callback.
 /// `payload` — нуль-терминированная UTF-8 JSON-строка, валидная только
@@ -61,6 +62,13 @@ impl ClientObserver for CallbackObserver {
 
     fn on_chats_changed(&self) {
         self.emit(RG_EVENT_CHATS, "{}");
+    }
+
+    fn on_private_chat_created(&self, chat: ChatInfo) {
+        self.emit(
+            RG_EVENT_PRIVATE_CHAT_CREATED,
+            &json!({"chat_id": chat.id, "user_id": chat.user_id}).to_string(),
+        );
     }
 
     fn on_messages_changed(&self, chat_id: i64) {

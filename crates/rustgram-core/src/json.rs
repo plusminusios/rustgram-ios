@@ -265,33 +265,50 @@ pub fn parse_topic(value: &Value) -> TopicInfo {
 
 /// Позиция чата в основном списке или архиве.
 pub fn chat_order(positions: &Value) -> Option<i64> {
+    let positions = positions.as_array()?;
     positions
-        .as_array()?
         .iter()
         .find(|position| {
-            matches!(
-                position.get("list").map(type_of),
-                Some("chatListMain" | "chatListArchive")
-            )
+            is_chat_list_position(position) && get_i64(position, "order").unwrap_or(0) > 0
+        })
+        .or_else(|| {
+            positions
+                .iter()
+                .find(|position| is_chat_list_position(position))
         })
         .and_then(|position| get_i64(position, "order"))
 }
 
-fn main_is_pinned(positions: &Value) -> Option<bool> {
+fn is_pinned(positions: &Value) -> Option<bool> {
+    let positions = positions.as_array()?;
     positions
-        .as_array()?
         .iter()
-        .find(|position| position.get("list").map(type_of) == Some("chatListMain"))
+        .find(|position| {
+            is_chat_list_position(position) && get_i64(position, "order").unwrap_or(0) > 0
+        })
+        .or_else(|| {
+            positions
+                .iter()
+                .find(|position| is_chat_list_position(position))
+        })
         .map(|position| get_bool(position, "is_pinned"))
+}
+
+fn is_chat_list_position(position: &Value) -> bool {
+    matches!(
+        position.get("list").map(type_of),
+        Some("chatListMain" | "chatListArchive")
+    )
 }
 
 pub fn is_archived(positions: &Value) -> bool {
     positions
         .as_array()
         .map(|items| {
-            items
-                .iter()
-                .any(|position| position.get("list").map(type_of) == Some("chatListArchive"))
+            items.iter().any(|position| {
+                position.get("list").map(type_of) == Some("chatListArchive")
+                    && get_i64(position, "order").unwrap_or(0) > 0
+            })
         })
         .unwrap_or(false)
 }
@@ -363,10 +380,7 @@ pub fn parse_chat(value: &Value) -> ChatInfo {
         photo_path,
         photo_file_id,
         last_read_outbox_message_id: get_i64(value, "last_read_outbox_message_id").unwrap_or(0),
-        is_pinned: value
-            .get("positions")
-            .and_then(main_is_pinned)
-            .unwrap_or(false),
+        is_pinned: value.get("positions").and_then(is_pinned).unwrap_or(false),
         is_archived: value.get("positions").map(is_archived).unwrap_or(false),
         user_id,
         // Присутствие приходит не в объекте chat, а в user: движок
@@ -759,6 +773,10 @@ pub fn parse_message(
         .and_then(message_preview)
         .unwrap_or_else(|| "Сообщение".to_owned());
     let sending_state = value.get("sending_state").map(type_of).unwrap_or("");
+    let can_retry = value
+        .get("sending_state")
+        .filter(|state| type_of(state) == "messageSendingStateFailed")
+        .is_some_and(|state| get_bool(state, "can_retry"));
 
     let (kind, media_path, file_name, duration, width, height, media_file_id) = media
         .map(|media| {
@@ -798,6 +816,7 @@ pub fn parse_message(
         is_outgoing: get_bool(value, "is_outgoing"),
         is_pending: sending_state == "messageSendingStatePending",
         is_failed: sending_state == "messageSendingStateFailed",
+        can_retry,
         reply_to_message_id,
         reply_preview,
         is_edited,
@@ -817,6 +836,16 @@ pub fn full_name(user: &UserInfo) -> String {
 
 pub fn chat_list_main() -> Value {
     json!({"@type": "chatListMain"})
+}
+
+pub fn id_array(value: &Value, field: &str) -> Vec<i64> {
+    value
+        .get(field)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(value_i64)
+        .collect()
 }
 
 pub fn parse_available_gifts(value: &Value) -> Vec<GiftInfo> {

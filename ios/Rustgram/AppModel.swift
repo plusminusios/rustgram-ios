@@ -26,7 +26,9 @@ final class AppModel: ObservableObject {
     @Published var editingMessage: MessageInfo?
     @Published var searchQuery = ""
     @Published private(set) var searchResults: [MessageInfo] = []
-    @Published var searchResultChat: ChatInfo? = nil
+    @Published private(set) var publicSearchResults: [ChatInfo] = []
+    @Published private(set) var isSearchingPublicChats = false
+    @Published private(set) var createdPrivateChat: ChatInfo?
     @Published private(set) var pinnedMessage: MessageInfo?
     @Published private(set) var gifts: [GiftInfo] = []
     @Published private(set) var receivedGifts: [ReceivedGiftInfo] = []
@@ -196,6 +198,10 @@ final class AppModel: ObservableObject {
             me = client.me()
         } else {
             chats = []
+            contacts = []
+            publicSearchResults = []
+            isSearchingPublicChats = false
+            createdPrivateChat = nil
             me = nil
             activeChat = nil
             activeTopic = nil
@@ -212,6 +218,8 @@ final class AppModel: ObservableObject {
         gifts = client.gifts()
         receivedGifts = client.receivedGifts()
         contacts = client.contacts()
+        publicSearchResults = client.publicSearchResults()
+        isSearchingPublicChats = client.isSearchingPublicChats()
         if let activeChat {
             self.activeChat = chats.first { $0.id == activeChat.id } ?? activeChat
         }
@@ -462,12 +470,17 @@ final class AppModel: ObservableObject {
         client.deleteMessages(chatId: chat.id, messageIds: [message.id], revoke: revoke)
     }
 
+    func resendMessage(_ message: MessageInfo) {
+        guard let chat = activeChat, message.isFailed, message.canRetry else { return }
+        client.resendMessage(chatId: chat.id, messageId: message.id)
+    }
+
     func forwardMessage(_ message: MessageInfo, toChatId: Int64, toTopicId: Int32 = 0) {
-        guard let chat = activeChat, message.id > 0 else { return }
+        guard message.chatId != 0, message.id > 0 else { return }
         client.forwardMessages(
             toChatId: toChatId,
             toTopicId: toTopicId,
-            fromChatId: chat.id,
+            fromChatId: message.chatId,
             messageIds: [message.id]
         )
     }
@@ -766,8 +779,12 @@ final class AppModel: ObservableObject {
         client.setChatArchived(chatId: chat.id, archived: archived)
     }
 
+    func setChatPinned(_ chat: ChatInfo, isPinned: Bool) {
+        client.setChatPinned(chatId: chat.id, isPinned: isPinned, archived: chat.isArchived)
+    }
+
     var mainChats: [ChatInfo] {
-        chats.filter { !$0.isArchived }
+        chats.filter { !$0.isArchived && $0.order != 0 }
     }
 
     var archivedChats: [ChatInfo] {
@@ -790,11 +807,18 @@ final class AppModel: ObservableObject {
     }
 
     func openPrivateChat(userId: Int64) {
+        createdPrivateChat = nil
         client.createPrivateChat(userId: userId)
     }
 
-    func searchPublicChat(username: String) {
-        client.searchPublicChat(username: username)
+    func searchPublicChats(query: String) {
+        client.searchPublicChats(query: query)
+        publicSearchResults = client.publicSearchResults()
+        isSearchingPublicChats = client.isSearchingPublicChats()
+    }
+
+    fileprivate func applyPrivateChatCreated(_ chat: ChatInfo) {
+        createdPrivateChat = chat
     }
 
     func sendGift(giftId: Int64, userId: Int64) {
@@ -1005,6 +1029,7 @@ final class AppModel: ObservableObject {
 private enum ClientEvent {
     case authorization(AuthState, String)
     case chats
+    case privateChatCreated(ChatInfo)
     case messages(Int64)
     case topics(Int64)
     case error(String)
@@ -1037,6 +1062,10 @@ private final class WeakClientObserver: ClientObserver, @unchecked Sendable {
         deliver(.chats)
     }
 
+    func onPrivateChatCreated(chat: ChatInfo) {
+        deliver(.privateChatCreated(chat))
+    }
+
     func onMessagesChanged(chatId: Int64) {
         deliver(.messages(chatId))
     }
@@ -1065,6 +1094,8 @@ private final class WeakClientObserver: ClientObserver, @unchecked Sendable {
                 target.applyAuthorizationState(state, hint: hint)
             case .chats:
                 target.applyChatsChanged()
+            case let .privateChatCreated(chat):
+                target.applyPrivateChatCreated(chat)
             case let .messages(chatId):
                 target.applyMessagesChanged(chatId)
             case let .topics(chatId):

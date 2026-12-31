@@ -259,6 +259,8 @@ pub struct MessageInfo {
     pub is_outgoing: bool,
     pub is_pending: bool,
     pub is_failed: bool,
+    /// TDLib разрешает повторить эту неудачную отправку.
+    pub can_retry: bool,
     /// ID сообщения, на которое ответили; 0 если нет.
     pub reply_to_message_id: i64,
     /// Короткий текст/превью ответа.
@@ -291,6 +293,7 @@ pub struct UserInfo {
 pub trait ClientObserver: Send + Sync {
     fn on_authorization_state(&self, state: AuthState, hint: String);
     fn on_chats_changed(&self);
+    fn on_private_chat_created(&self, chat: ChatInfo);
     fn on_messages_changed(&self, chat_id: i64);
     fn on_topics_changed(&self, chat_id: i64);
     fn on_error(&self, message: String);
