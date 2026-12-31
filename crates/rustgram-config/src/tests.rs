@@ -22,7 +22,7 @@ fn defaults_are_valid_and_versioned() {
     let mut config = AppConfig::fresh();
     assert_eq!(config.schema_version, SCHEMA_VERSION);
     assert!(config.validate().is_empty());
-    assert_eq!(config.appearance.theme, ThemeId::LiquidMorph);
+    assert_eq!(config.appearance.theme, ThemeId::MaterialYou);
     assert!(!config.network.ws_proxy_enabled);
 }
 
@@ -183,13 +183,13 @@ fn registry_has_three_named_themes() {
     let material = registry.get("material-you").expect("material-you есть");
     let nothing = registry.get("nothing-ui").expect("nothing-ui есть");
     let liquid = registry.get("liquid-morph").expect("liquid-morph есть");
-    assert_eq!(material.name, "Material You");
+    assert_eq!(material.name, "Telegram");
     assert!(material.light.tone != material.light.canvas);
     // NothingUI: монохромный фон и точечная сетка.
     assert!(nothing.dot_grid);
     assert!(!nothing.glass);
-    // Liquid Morph: стекло и морфинг форм.
-    assert!(liquid.glass && liquid.morph_shapes);
+    // Liquid Morph remains available without enabling glass effects.
+    assert!(!liquid.glass && !liquid.morph_shapes);
     assert!(!liquid.dot_grid);
 }
 

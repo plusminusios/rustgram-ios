@@ -12,7 +12,6 @@ struct SettingsView: View {
     @State private var darkMode: UiDarkMode = .system
     @State private var accentIntensity: Double = 1.0
     @State private var animations = true
-    @State private var transparency = true
     @State private var logLevel: UiLogLevel = .info
     @State private var cacheMessages: Double = 400
     @State private var pluginBudget: Double = 4_000_000
@@ -123,7 +122,7 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - Оформление (Material You / NothingUI / Liquid Morph)
+    // MARK: - Оформление
 
     private var appearanceSection: some View {
         Section {
@@ -148,9 +147,6 @@ struct SettingsView: View {
 
             Toggle("Анимации", isOn: $animations)
                 .onChange(of: animations) { _ in pushAppearance() }
-            Toggle("Прозрачность и стекло", isOn: $transparency)
-                .onChange(of: transparency) { _ in pushAppearance() }
-
             if appearance == .materialYou {
                 VStack(alignment: .leading, spacing: 6) {
                     LabeledContent("Интенсивность акцента") {
@@ -170,7 +166,7 @@ struct SettingsView: View {
         } header: {
             Text("Оформление")
         } footer: {
-            Text("Темы загружаются из конфигурации ядра и переопределяются файлами в Documents/config/themes.")
+            Text("Используются сплошные поверхности и системные цвета Telegram.")
         }
     }
 
@@ -289,7 +285,6 @@ struct SettingsView: View {
         darkMode = appearanceSettings.darkMode
         accentIntensity = appearanceSettings.accentIntensity
         animations = appearanceSettings.animations
-        transparency = appearanceSettings.transparency
         let performance = model.settings.performance()
         logLevel = performance.logLevel
         cacheMessages = Double(performance.cacheMaxMessagesPerChat)
@@ -307,8 +302,7 @@ struct SettingsView: View {
         model.setAppearanceSetting(appearance,
                                    darkMode: darkMode,
                                    accentIntensity: accentIntensity,
-                                   animations: animations,
-                                   transparency: transparency)
+                                   animations: animations)
     }
 
     private func pushPerformance() {

@@ -1,8 +1,7 @@
 //! Темы оформления как данные: Material You, NothingUI, Liquid Morph.
 //!
-//! Каждая тема — независимая визуальная система: палитры light/dark,
-//! типографика, радиусы, параметры анимаций и характерные приёмы
-//! (точечная сетка NothingUI, стекло Liquid Morph, тон-палитра Material You).
+//! Каждая тема задаёт палитры light/dark, типографику, радиусы и параметры
+//! анимаций. Стандартная тема Telegram использует сплошные поверхности.
 //! Определения можно переопределять файлами в `config/themes/*.json` —
 //! они валидируются и при ошибке откатываются к встроенным.
 
@@ -123,8 +122,8 @@ static BUILTINS: [ThemeDefinition; 3] = [
     ThemeDefinition {
         id: String::new(),
         name: String::new(),
-        light: ThemeColors::new(0x59418D, 0xF4F0FA, 0xFFFBFF, 0xE9DDFF, 0xFFFFFF),
-        dark: ThemeColors::new(0xD6BCFF, 0x171321, 0x251E32, 0x403155, 0x17141D),
+        light: ThemeColors::new(0x007AFF, 0xFFFFFF, 0xFFFFFF, 0xE6F2FC, 0xFFFFFF),
+        dark: ThemeColors::new(0x0A84FF, 0x000000, 0x1C1C1E, 0x19324A, 0xFFFFFF),
         corner_radius: 16.0,
         typography: Typography::Default,
         animation_response: 0.16,
@@ -156,15 +155,15 @@ static BUILTINS: [ThemeDefinition; 3] = [
         animation_response: 0.27,
         animation_damping: 0.62,
         dot_grid: false,
-        glass: true,
-        morph_shapes: true,
+        glass: false,
+        morph_shapes: false,
     },
 ];
 
 /// Имена встроенных тем (id уже заполнены в `BUILTINS`).
 fn builtin_name(id: &str) -> &'static str {
     match id {
-        "material-you" => "Material You",
+        "material-you" => "Telegram",
         "nothing-ui" => "NothingUI",
         _ => "Liquid Morph",
     }

@@ -1,13 +1,13 @@
 {
   "schema_version": 2,
   "appearance": {
-    "theme": "liquid-morph",
+    "theme": "material-you",
     "dark_mode": "system",
     "accent_override": null,
     "corner_radius_override": null,
     "accent_intensity": 1.0,
     "animations": true,
-    "transparency": true
+    "transparency": false
   },
   "performance": {
     "log_level": "info",

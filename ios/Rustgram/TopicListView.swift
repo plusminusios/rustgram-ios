@@ -19,7 +19,7 @@ struct TopicListView: View {
                         TopicRow(topic: topic)
                     }
                     .listRowBackground(RustgramConversationRowBackground(isUnread: topic.unreadCount > 0))
-                    .listRowSeparator(appearance == .liquidMorph ? .visible : .hidden)
+                    .listRowSeparator(.visible)
                 }
                 if model.hasMoreTopics {
                     HStack {

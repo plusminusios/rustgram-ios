@@ -48,28 +48,33 @@ impl TdlibUpstream {
             .spawn({
                 struct SendPtr(*mut std::ffi::c_void);
                 unsafe impl Send for SendPtr {}
-                impl SendPtr { fn as_ptr(&self) -> *mut std::ffi::c_void { self.0 } }
+                impl SendPtr {
+                    fn as_ptr(&self) -> *mut std::ffi::c_void {
+                        self.0
+                    }
+                }
                 let client_ptr = SendPtr(client);
                 move || {
                     let client = client_ptr.as_ptr();
-                loop {
-                    // Короткий таймаут: поток замечает остановку за ≤0.5 с.
-                    if reader_closed.load(Ordering::Acquire) {
-                        break;
+                    loop {
+                        // Короткий таймаут: поток замечает остановку за ≤0.5 с.
+                        if reader_closed.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let response = unsafe { td_json_client_receive(client, 0.5) };
+                        if response.is_null() {
+                            continue;
+                        }
+                        let text = unsafe { CStr::from_ptr(response) }
+                            .to_string_lossy()
+                            .into_owned();
+                        unsafe { free(response as *mut c_void) };
+                        // Нет подписчиков — сообщение теряется; состояние можно
+                        // перезапросить, обновления не критичны для моста.
+                        let _ = reader_sender.send(text);
                     }
-                    let response = unsafe { td_json_client_receive(client, 0.5) };
-                    if response.is_null() {
-                        continue;
-                    }
-                    let text = unsafe { CStr::from_ptr(response) }
-                        .to_string_lossy()
-                        .into_owned();
-                    unsafe { free(response as *mut c_void) };
-                    // Нет подписчиков — сообщение теряется; состояние можно
-                    // перезапросить, обновления не критичны для моста.
-                    let _ = reader_sender.send(text);
                 }
-            }})
+            })
             .map_err(|e| format!("не запустить поток чтения TDLib: {e}"))?;
         Ok(Arc::new(Self {
             client: AtomicPtr::new(client),

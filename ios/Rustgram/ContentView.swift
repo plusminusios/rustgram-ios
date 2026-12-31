@@ -8,7 +8,7 @@ struct ContentView: View {
             if model.needsCredentials {
                 CredentialsWarning()
             } else if model.authState == .ready {
-                ChatListView(model: model)
+                MainTabView(model: model)
             } else {
                 AuthView(model: model)
             }

@@ -3,8 +3,7 @@ import SwiftUI
 struct MainTabView: View {
     @ObservedObject var model: AppModel
     @State private var selectedTab = 1
-    @State private var archiveRequest = 0
-    @AppStorage("liquidGlassEnabled") private var liquidGlassEnabled = true
+    @State private var showArchive = false
     @AppStorage("animationsEnabled") private var animationsEnabled = true
 
     var body: some View {
@@ -19,16 +18,14 @@ struct MainTabView: View {
             }
             .tag(0)
 
-            ChatListView(model: model)
+            ChatListView(model: model, showArchive: $showArchive)
                 .tabItem {
                     Label("Чаты", systemImage: selectedTab == 1 ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right")
                 }
                 .badge(model.mainChats.reduce(0) { $0 + Int($1.unreadCount) })
                 .tag(1)
 
-            NavigationStack {
-                SearchView(model: model)
-            }
+            NavigationStack { SearchView(model: model) }
             .tabItem {
                 Label("Поиск", systemImage: "magnifyingglass")
             }
@@ -36,7 +33,8 @@ struct MainTabView: View {
 
             NavigationStack {
                 SettingsView(model: model) {
-                    archiveRequest += 1
+                    model.loadArchivedChats()
+                    showArchive = true
                     selectedTab = 1
                 }
             }
@@ -45,12 +43,9 @@ struct MainTabView: View {
             }
             .tag(3)
         }
-        .background(LiquidGlassBackdrop(enabled: liquidGlassEnabled, animated: animationsEnabled))
+        .background(Color(.systemBackground))
         .animation(animationsEnabled ? .easeInOut(duration: 0.22) : nil, value: selectedTab)
-        .toolbarBackground(
-            liquidGlassEnabled ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(.bar),
-            for: .tabBar
-        )
+        .toolbarBackground(Color(.systemBackground), for: .tabBar)
         .toolbarBackground(.visible, for: .tabBar)
     }
 }

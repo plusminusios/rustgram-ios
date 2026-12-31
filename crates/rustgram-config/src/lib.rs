@@ -116,13 +116,13 @@ pub struct AppearanceSettings {
 impl Default for AppearanceSettings {
     fn default() -> Self {
         Self {
-            theme: ThemeId::LiquidMorph,
+            theme: ThemeId::MaterialYou,
             dark_mode: DarkMode::System,
             accent_override: None,
             corner_radius_override: None,
             accent_intensity: 1.0,
             animations: true,
-            transparency: true,
+            transparency: false,
         }
     }
 }
@@ -213,10 +213,10 @@ impl AppConfig {
         let mut fixes = Vec::new();
         if !ThemeId::ALL.contains(&self.appearance.theme) {
             fixes.push(format!(
-                "appearance.theme: {:?} заменён на liquid-morph",
+                "appearance.theme: {:?} заменён на telegram",
                 self.appearance.theme
             ));
-            self.appearance.theme = ThemeId::LiquidMorph;
+            self.appearance.theme = ThemeId::MaterialYou;
         }
         if !(0.0..=1.0).contains(&self.appearance.accent_intensity) {
             fixes.push(format!(
@@ -315,7 +315,7 @@ pub fn migrate(value: &mut serde_json::Value) -> Result<Vec<String>> {
             let mapped = match theme.as_str() {
                 "dot" | "nothing-ui" => ThemeId::NothingUi.as_str(),
                 "material3" | "material-you" => ThemeId::MaterialYou.as_str(),
-                _ => ThemeId::LiquidMorph.as_str(),
+                _ => ThemeId::MaterialYou.as_str(),
             };
             if !value
                 .as_object()

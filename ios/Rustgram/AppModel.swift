@@ -98,8 +98,7 @@ final class AppModel: ObservableObject {
     func setAppearanceSetting(_ theme: RustgramAppearance,
                               darkMode: UiDarkMode,
                               accentIntensity: Double,
-                              animations: Bool,
-                              transparency: Bool) {
+                              animations: Bool) {
         self.darkMode = darkMode
         let uiTheme: UiThemeId
         switch theme {
@@ -115,10 +114,9 @@ final class AppModel: ObservableObject {
             cornerRadiusOverride: current.cornerRadiusOverride,
             accentIntensity: accentIntensity,
             animations: animations,
-            transparency: transparency
+            transparency: false
         ))
         RustgramAppearance.animationsEnabled = animations
-        RustgramAppearance.transparencyEnabled = transparency
         RustgramAppearance.accentIntensity = min(max(accentIntensity, 0), 1)
         objectWillChange.send()
     }
@@ -762,6 +760,10 @@ final class AppModel: ObservableObject {
 
     func loadArchivedChats() {
         client.loadArchivedChats()
+    }
+
+    func setChatArchived(_ chat: ChatInfo, archived: Bool) {
+        client.setChatArchived(chatId: chat.id, archived: archived)
     }
 
     var mainChats: [ChatInfo] {

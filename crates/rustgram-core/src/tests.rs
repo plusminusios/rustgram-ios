@@ -664,7 +664,7 @@ fn sending_message_shows_pending_then_replaces_it_with_real_id() {
     let content = &send_request["input_message_content"];
     assert_eq!(content["@type"], "inputMessageText");
     assert_eq!(content["text"]["text"], "Тестовое сообщение");
-    assert_eq!(send_request["chat_id"], "-1001234567890");
+    assert_eq!(send_request["chat_id"], json!(-1001234567890_i64));
 
     transport.push(json!({
         "@type": "updateMessageSendSucceeded",
@@ -705,7 +705,7 @@ fn chat_updates_apply_position_preview_and_read_state() {
 
     transport.push(json!({
         "@type": "updateChatPosition",
-        "chat_id": "-1001234567890",
+        "chat_id": -1001234567890_i64,
         "position": {
             "@type": "chatPosition",
             "list": {"@type": "chatListMain"},
@@ -719,7 +719,7 @@ fn chat_updates_apply_position_preview_and_read_state() {
 
     transport.push(json!({
         "@type": "updateChatLastMessage",
-        "chat_id": "-1001234567890",
+        "chat_id": -1001234567890_i64,
         "last_message": message(50, -1001234567890, "Новое", false),
         "positions": [{
             "@type": "chatPosition",
@@ -739,13 +739,154 @@ fn chat_updates_apply_position_preview_and_read_state() {
 
     transport.push(json!({
         "@type": "updateChatReadInbox",
-        "chat_id": "-1001234567890",
+        "chat_id": -1001234567890_i64,
         "unread_count": 0
     }));
     assert!(
         wait_until(|| (client.chats()[0].unread_count == 0).then_some(())).is_some(),
         "updateChatReadInbox должен сбрасывать счётчик"
     );
+}
+
+#[test]
+fn archive_position_updates_visibility_and_chat_moves_with_add_chat_to_list() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+
+    transport.push(json!({
+        "@type": "updateNewChat",
+        "chat": chat(-1001234567890, "Чат", 5)
+    }));
+    assert!(wait_until(|| (client.chats().len() == 1).then_some(())).is_some());
+    assert!(!client.chats()[0].is_archived);
+
+    transport.push(json!({
+        "@type": "updateChatPosition",
+        "chat_id": -1001234567890_i64,
+        "position": {
+            "@type": "chatPosition",
+            "list": {"@type": "chatListArchive"},
+            "order": "42"
+        }
+    }));
+    assert!(
+        wait_until(|| {
+            (client.chats()[0].is_archived && client.chats()[0].order == 42).then_some(())
+        })
+        .is_some()
+    );
+
+    transport.push(json!({
+        "@type": "updateChatPosition",
+        "chat_id": -1001234567890_i64,
+        "position": {
+            "@type": "chatPosition",
+            "list": {"@type": "chatListArchive"},
+            "order": "0",
+            "is_pinned": false
+        }
+    }));
+    assert!(
+        wait_until(|| {
+            (!client.chats()[0].is_archived && client.chats()[0].order == 0).then_some(())
+        })
+        .is_some()
+    );
+
+    transport.push(json!({
+        "@type": "updateChatPosition",
+        "chat_id": -1001234567890_i64,
+        "position": {
+            "@type": "chatPosition",
+            "list": {"@type": "chatListMain"},
+            "order": "17",
+            "is_pinned": false
+        }
+    }));
+    assert!(wait_until(|| (client.chats()[0].order == 17).then_some(())).is_some());
+
+    transport.push(json!({
+        "@type": "updateChatPosition",
+        "chat_id": -1001234567890_i64,
+        "position": {
+            "@type": "chatPosition",
+            "list": {"@type": "chatListArchive"},
+            "order": "0",
+            "is_pinned": false
+        }
+    }));
+    assert!(
+        wait_until(|| {
+            (!client.chats()[0].is_archived && client.chats()[0].order == 17).then_some(())
+        })
+        .is_some()
+    );
+
+    client.set_chat_archived(-1001234567890, true);
+    let requests = transport.requests_named("addChatToList");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["chat_id"], json!(-1001234567890_i64));
+    assert_eq!(requests[0]["chat_list"]["@type"], "chatListArchive");
+
+    client.set_chat_archived(-1001234567890, false);
+    let requests = transport.requests_named("addChatToList");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1]["chat_id"], json!(-1001234567890_i64));
+    assert_eq!(requests[1]["chat_list"]["@type"], "chatListMain");
+    assert!(transport.requests_named("removeChatFromList").is_empty());
+}
+
+#[test]
+fn archived_chat_payload_preserves_archive_position() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+
+    let mut archived = chat(-1001234567890, "Архивный чат", 0);
+    archived["positions"] = json!([{
+        "@type": "chatPosition",
+        "list": {"@type": "chatListArchive"},
+        "order": "42",
+        "is_pinned": false
+    }]);
+    transport.push(json!({
+        "@type": "updateNewChat",
+        "chat": archived
+    }));
+
+    assert!(
+        wait_until(|| {
+            client
+                .chats()
+                .first()
+                .and_then(|chat| (chat.is_archived && chat.order == 42).then_some(()))
+        })
+        .is_some()
+    );
+}
+
+#[test]
+fn moving_chat_between_lists_updates_archive_state_from_tdlib_updates() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+    transport.push(json!({
+        "@type": "updateNewChat",
+        "chat": chat(-1001234567890, "Чат", 5)
+    }));
+    assert!(wait_until(|| (client.chats().len() == 1).then_some(())).is_some());
+
+    transport.push(json!({
+        "@type": "updateChatAddedToList",
+        "chat_id": -1001234567890_i64,
+        "chat_list": {"@type": "chatListArchive"}
+    }));
+    assert!(wait_until(|| client.chats()[0].is_archived.then_some(())).is_some());
+
+    transport.push(json!({
+        "@type": "updateChatAddedToList",
+        "chat_id": -1001234567890_i64,
+        "chat_list": {"@type": "chatListMain"}
+    }));
+    assert!(wait_until(|| (!client.chats()[0].is_archived).then_some(())).is_some());
 }
 
 #[test]
@@ -829,6 +970,7 @@ fn opening_chat_marks_incoming_messages_read() {
         .expect("viewMessages должен быть отправлен после истории");
     let ids = view["message_ids"].as_array().unwrap();
     assert_eq!(ids.len(), 2);
+    assert_eq!(ids, &[json!(21), json!(20)]);
     // source обязателен; для обычного чата — история чата.
     assert_eq!(view["source"]["@type"], "messageSourceChatHistory");
     assert_eq!(view["force_read"], true);
@@ -911,20 +1053,38 @@ fn archived_chats_request_matches_tdlib_schema() {
     complete_login(&transport, &observer);
 
     client.load_archived_chats();
-    let request = transport
-        .wait_for_request("getChats")
-        .expect("getChats должен быть отправлен");
-    // Фильтр по архиву и обязательный limit; без удалённых offset-полей.
-    assert!(request.get("offset_order").is_none());
-    assert!(request.get("offset_chat_id").is_none());
-    // Первый запрос — основной список (chatListMain), архив приходит вторым.
-    let requests = transport.requests_named("getChats");
-    let archive = requests
-        .iter()
-        .find(|request| request["chat_list"]["@type"] == "chatListArchive")
-        .expect("архивный getChats должен быть отправлен")
-        .clone();
+    let load = wait_until(|| {
+        transport
+            .requests_named("loadChats")
+            .into_iter()
+            .find(|request| request["chat_list"]["@type"] == "chatListArchive")
+    })
+    .expect("loadChats должен быть отправлен");
+    assert_eq!(load["chat_list"]["@type"], "chatListArchive");
+    client.load_archived_chats();
+    assert_eq!(
+        transport
+            .requests_named("loadChats")
+            .iter()
+            .filter(|request| request["chat_list"]["@type"] == "chatListArchive")
+            .count(),
+        1,
+        "пока идёт загрузка архива, повторный запрос не отправляется"
+    );
+    let initial_get_chats = transport.requests_named("getChats").len();
+
+    transport.push(json!({"@type": "ok", "@extra": load["@extra"]}));
+    let archive = wait_until(|| {
+        transport
+            .requests_named("getChats")
+            .into_iter()
+            .skip(initial_get_chats)
+            .find(|request| request["chat_list"]["@type"] == "chatListArchive")
+    })
+    .expect("getChats архива должен быть отправлен после loadChats");
+    assert_eq!(archive["chat_list"]["@type"], "chatListArchive");
     assert!(archive.get("offset_order").is_none());
+    assert!(archive.get("offset_chat_id").is_none());
     assert!(archive["limit"].as_i64().unwrap() > 0);
 }
 
@@ -941,7 +1101,7 @@ fn presence_from_user_is_exposed_on_private_chat() {
             "id": "777",
             "title": "Аня",
             "unread_count": 0,
-            "type": {"@type": "chatTypePrivate", "user_id": "42"},
+            "type": {"@type": "chatTypePrivate", "user_id": 42},
             "positions": [{
                 "@type": "chatPosition",
                 "list": {"@type": "chatListMain"},
@@ -962,7 +1122,7 @@ fn presence_from_user_is_exposed_on_private_chat() {
     let request = transport
         .wait_for_request("getUser")
         .expect("getUser должен быть отправлен для присутствия");
-    assert_eq!(request["user_id"], "42");
+    assert_eq!(request["user_id"], 42);
     transport.push(json!({
         "@type": "user", "@extra": request["@extra"].clone(),
         "id": 42, "first_name": "Аня", "last_name": "Петрова",
@@ -976,7 +1136,7 @@ fn presence_from_user_is_exposed_on_private_chat() {
     // Живое обновление присутствия — updateUserStatus.
     transport.push(json!({
         "@type": "updateUserStatus",
-        "user_id": "42",
+        "user_id": 42,
         "status": {"@type": "userStatusRecently"}
     }));
     assert!(
@@ -1122,7 +1282,7 @@ fn document_and_voice_messages_are_classified() {
     let document = json!({
         "@type": "message",
         "id": 40,
-        "chat_id": "42",
+        "chat_id": 42,
         "date": 1700000000,
         "content": {
             "@type": "messageDocument",
@@ -1148,7 +1308,7 @@ fn document_and_voice_messages_are_classified() {
     let voice = json!({
         "@type": "message",
         "id": 41,
-        "chat_id": "42",
+        "chat_id": 42,
         "date": 1700000000,
         "content": {
             "@type": "messageVoiceNote",
@@ -1367,7 +1527,7 @@ fn forum_topics_are_loaded_and_exposed() {
     let request = transport
         .wait_for_request("getForumTopics")
         .expect("getForumTopics должен быть отправлен");
-    assert_eq!(request["chat_id"], "-1009876543210");
+    assert_eq!(request["chat_id"], json!(-1009876543210_i64));
 
     transport.push(json!({
         "@type": "forumTopics",
@@ -1398,7 +1558,7 @@ fn forum_topics_are_loaded_and_exposed() {
     // Переключение режима отображения форума обновляет флаг в кеше.
     transport.push(json!({
         "@type": "updateChatViewAsTopics",
-        "chat_id": "-1009876543210",
+        "chat_id": -1009876543210_i64,
         "view_as_topics": false
     }));
     assert!(

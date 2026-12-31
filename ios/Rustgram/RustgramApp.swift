@@ -4,12 +4,11 @@ import SwiftUI
 struct RustgramApp: App {
     @StateObject private var model = AppModel()
     @AppStorage("rustgramAppearance") private var storedAppearance = ""
-    @AppStorage("liquidGlassEnabled") private var legacyGlassEnabled = true
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
-            let appearance = RustgramAppearance.resolve(storedAppearance, legacyGlassEnabled: legacyGlassEnabled)
+            let appearance = RustgramAppearance.resolve(storedAppearance)
             ContentView(model: model)
                 .environment(\.rustgramAppearance, appearance)
                 .tint(appearance.palette.accent)

@@ -138,7 +138,7 @@ pub struct ChatInfo {
     pub title: String,
     pub last_message: Option<String>,
     pub unread_count: u32,
-    /// Позиция в основном списке чатов; чем больше, тем выше чат.
+    /// Позиция в основном списке или архиве; чем больше, тем выше чат.
     pub order: i64,
     pub is_channel: bool,
     /// Чат — форум: его сообщения разбиты на топики.

@@ -263,12 +263,17 @@ pub fn parse_topic(value: &Value) -> TopicInfo {
     }
 }
 
-/// Позиция чата в основном списке (не в архиве).
-pub fn main_order(positions: &Value) -> Option<i64> {
+/// Позиция чата в основном списке или архиве.
+pub fn chat_order(positions: &Value) -> Option<i64> {
     positions
         .as_array()?
         .iter()
-        .find(|position| position.get("list").map(type_of) == Some("chatListMain"))
+        .find(|position| {
+            matches!(
+                position.get("list").map(type_of),
+                Some("chatListMain" | "chatListArchive")
+            )
+        })
         .and_then(|position| get_i64(position, "order"))
 }
 
@@ -280,9 +285,9 @@ fn main_is_pinned(positions: &Value) -> Option<bool> {
         .map(|position| get_bool(position, "is_pinned"))
 }
 
-fn is_archived(positions: Option<&Value>) -> bool {
+pub fn is_archived(positions: &Value) -> bool {
     positions
-        .and_then(Value::as_array)
+        .as_array()
         .map(|items| {
             items
                 .iter()
@@ -325,7 +330,7 @@ pub fn chat_photo_file_id(photo: &Value) -> i32 {
 
 pub fn parse_chat(value: &Value) -> ChatInfo {
     let chat_type = value.get("type").map(type_of).unwrap_or("");
-    let order = value.get("positions").and_then(main_order).unwrap_or(0);
+    let order = value.get("positions").and_then(chat_order).unwrap_or(0);
     let photo = value.get("photo");
     let photo_path = photo.and_then(parse_photo_path);
     let photo_file_id = photo.map(chat_photo_file_id).unwrap_or(0);
@@ -362,7 +367,7 @@ pub fn parse_chat(value: &Value) -> ChatInfo {
             .get("positions")
             .and_then(main_is_pinned)
             .unwrap_or(false),
-        is_archived: is_archived(value.get("positions")),
+        is_archived: value.get("positions").map(is_archived).unwrap_or(false),
         user_id,
         // Присутствие приходит не в объекте chat, а в user: движок
         // заполняет поле из кеша пользователей.

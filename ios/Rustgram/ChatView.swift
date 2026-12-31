@@ -42,7 +42,6 @@ struct ChatView: View {
     @State private var historyArmed = false
     @State private var showProfile = false
     @Environment(\.rustgramAppearance) private var appearance
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -96,9 +95,7 @@ struct ChatView: View {
         .padding(.horizontal, 12)
     }
 
-    private var panel: AnyShapeStyle {
-        appearance.panelStyle(reduceTransparency: reduceTransparency)
-    }
+    private var panel: AnyShapeStyle { AnyShapeStyle(appearance.palette.surface) }
 
     private var canSend: Bool {
         !model.messageInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

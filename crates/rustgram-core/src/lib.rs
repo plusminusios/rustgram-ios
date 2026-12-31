@@ -128,6 +128,11 @@ impl TelegramClient {
         self.inner.load_archived_chats();
     }
 
+    /// Переместить чат в архив или вернуть его в основной список.
+    pub fn set_chat_archived(&self, chat_id: i64, archived: bool) {
+        self.inner.set_chat_archived(chat_id, archived);
+    }
+
     /// Список топиков форум-группы (сначала закреплённые).
     pub fn topics(&self, chat_id: i64) -> Vec<TopicInfo> {
         self.inner.topics(chat_id)

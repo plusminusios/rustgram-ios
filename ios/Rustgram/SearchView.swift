@@ -3,7 +3,6 @@ import SwiftUI
 struct SearchView: View {
     @ObservedObject var model: AppModel
     @State private var query = ""
-    @AppStorage("liquidGlassEnabled") private var liquidGlassEnabled = true
 
     private var localResults: [ChatInfo] {
         let value = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -24,7 +23,7 @@ struct SearchView: View {
                         } label: {
                             searchRow(chat)
                         }
-                        .glassRow(material: false, radius: 18)
+                        .listRowBackground(Color(.systemBackground))
                     }
                 }
             }
@@ -37,7 +36,7 @@ struct SearchView: View {
                     } label: {
                         searchRow(result)
                     }
-                    .glassRow(material: false, radius: 18)
+                    .listRowBackground(Color(.systemBackground))
                 }
             }
 
@@ -55,7 +54,6 @@ struct SearchView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 42)
                 .padding(.horizontal, 20)
-                .glassCard(radius: 24)
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
             }
@@ -69,7 +67,8 @@ struct SearchView: View {
                 model.searchPublicChat(username: value)
             }
         }
-        .glassScreen()
+        .scrollContentBackground(.hidden)
+        .background(Color(.systemGroupedBackground))
     }
 
     @ViewBuilder

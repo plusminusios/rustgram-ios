@@ -66,8 +66,11 @@ struct State {
 
 enum Pending {
     GetChat,
-    GetChats,
+    GetChats {
+        archived: bool,
+    },
     LoadChats,
+    LoadArchivedChats,
     SetTdlibParameters,
     GetChatHistory {
         chat_id: i64,
@@ -115,6 +118,7 @@ pub(crate) struct ClientInner {
     next_local_id: AtomicI64,
     closed: AtomicBool,
     chats_loading: AtomicBool,
+    archived_chats_loading: AtomicBool,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -136,6 +140,7 @@ impl ClientInner {
             next_local_id: AtomicI64::new(-1),
             closed: AtomicBool::new(false),
             chats_loading: AtomicBool::new(false),
+            archived_chats_loading: AtomicBool::new(false),
             worker: Mutex::new(None),
         });
         inner.start();
@@ -242,8 +247,12 @@ impl ClientInner {
                     self.observer.on_chats_changed();
                 }
             }
-            Some(Pending::GetChats) => {
-                self.chats_loading.store(false, Ordering::Release);
+            Some(Pending::GetChats { archived }) => {
+                if !archived {
+                    self.chats_loading.store(false, Ordering::Release);
+                } else {
+                    self.archived_chats_loading.store(false, Ordering::Release);
+                }
                 let ids: Vec<i64> = value
                     .get("chat_ids")
                     .and_then(Value::as_array)
@@ -252,11 +261,12 @@ impl ClientInner {
                 for chat_id in ids {
                     self.send_request(
                         "getChat",
-                        Map::from_iter([("chat_id".to_owned(), chat_id_string(chat_id))]),
+                        Map::from_iter([("chat_id".to_owned(), int53_value(chat_id))]),
                         Pending::GetChat,
                     );
                 }
             }
+            Some(Pending::LoadArchivedChats) => self.request_archived_chats(),
             Some(Pending::LoadChats) => {
                 // `loadChats` лишь наполняет локальную базу; сами чаты
                 // забирает параллельный getChats.
@@ -524,12 +534,30 @@ impl ClientInner {
                     .on_error(format!("Не удалось отправить сообщение: {message}"));
                 return;
             }
-            Some(Pending::GetChats) | Some(Pending::LoadChats) => {
+            Some(Pending::GetChats { archived }) => {
+                if !archived {
+                    self.chats_loading.store(false, Ordering::Release);
+                } else {
+                    self.archived_chats_loading.store(false, Ordering::Release);
+                }
+                // 404 означает, что в этом списке больше нет чатов.
+                if code == 404 {
+                    return;
+                }
+            }
+            Some(Pending::LoadChats) => {
                 self.chats_loading.store(false, Ordering::Release);
                 // 404 от loadChats/getChats означает «чатов больше нет».
                 if code == 404 {
                     return;
                 }
+            }
+            Some(Pending::LoadArchivedChats) => {
+                if code == 404 {
+                    self.request_archived_chats();
+                    return;
+                }
+                self.archived_chats_loading.store(false, Ordering::Release);
             }
             Some(Pending::GetChat) if code == 404 => return,
             Some(Pending::GetPinnedMessage { chat_id }) if code == 404 => {
@@ -609,7 +637,7 @@ impl ClientInner {
                     self.send_request(
                         "getMessage",
                         Map::from_iter([
-                            ("chat_id".to_owned(), chat_id_string(chat_id)),
+                            ("chat_id".to_owned(), int53_value(chat_id)),
                             ("message_id".to_owned(), json!(message_id)),
                         ]),
                         Pending::GetMessage { chat_id },
@@ -777,22 +805,52 @@ impl ClientInner {
                         .filter(|message| j::type_of(message) == "message")
                         .and_then(|message| message.get("content"))
                         .and_then(j::message_preview);
-                    let order = value.get("positions").and_then(j::main_order);
+                    let positions = value.get("positions");
                     let changed = self.mutate_chat(chat_id, |chat| {
                         let mut changed = false;
                         if chat.last_message != preview {
                             chat.last_message = preview;
                             changed = true;
                         }
-                        if let Some(order) = order
+                        if let Some(order) = positions.and_then(j::chat_order)
                             && chat.order != order
                         {
                             chat.order = order;
                             changed = true;
                         }
+                        if let Some(positions) = positions {
+                            let is_archived = j::is_archived(positions);
+                            if chat.is_archived != is_archived {
+                                chat.is_archived = is_archived;
+                                changed = true;
+                            }
+                        }
                         changed
                     });
                     if changed {
+                        self.observer.on_chats_changed();
+                    }
+                }
+            }
+            "updateChatAddedToList" | "updateChatRemovedFromList" => {
+                if let Some(chat_id) = j::get_i64(value, "chat_id") {
+                    let chat_list = value.get("chat_list").map(j::type_of);
+                    let is_archived = match (kind, chat_list) {
+                        ("updateChatAddedToList", Some("chatListArchive")) => Some(true),
+                        ("updateChatAddedToList", Some("chatListMain")) => Some(false),
+                        ("updateChatRemovedFromList", Some("chatListArchive")) => Some(false),
+                        _ => None,
+                    };
+                    if let Some(is_archived) = is_archived
+                        && self.mutate_chat(chat_id, |chat| {
+                            if chat.is_archived == is_archived {
+                                false
+                            } else {
+                                chat.is_archived = is_archived;
+                                true
+                            }
+                        })
+                    {
                         self.observer.on_chats_changed();
                     }
                 }
@@ -803,23 +861,52 @@ impl ClientInner {
                     value
                         .get("position")
                         .filter(|p| j::type_of(p) == "chatPosition"),
-                ) && position.get("list").map(j::type_of) == Some("chatListMain")
-                    && self.mutate_chat(chat_id, |chat| {
-                        let mut changed = false;
-                        if let Some(order) = j::get_i64(position, "order")
-                            && chat.order != order
-                        {
-                            chat.order = order;
-                            changed = true;
+                ) && self.mutate_chat(chat_id, |chat| {
+                    let mut changed = false;
+                    match position.get("list").map(j::type_of) {
+                        Some("chatListMain") => {
+                            let order = j::get_i64(position, "order").unwrap_or(0);
+                            if order > 0 {
+                                if chat.order != order {
+                                    chat.order = order;
+                                    changed = true;
+                                }
+                                if chat.is_archived {
+                                    chat.is_archived = false;
+                                    changed = true;
+                                }
+                            }
                         }
+                        Some("chatListArchive") => {
+                            let order = j::get_i64(position, "order").unwrap_or(0);
+                            let is_archived = order > 0;
+                            let was_archived = chat.is_archived;
+                            if is_archived && chat.order != order {
+                                chat.order = order;
+                                changed = true;
+                            }
+                            if chat.is_archived != is_archived {
+                                chat.is_archived = is_archived;
+                                changed = true;
+                            }
+                            if !is_archived && was_archived && chat.order != 0 {
+                                chat.order = 0;
+                                changed = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if position.get("list").map(j::type_of) == Some("chatListMain")
+                        && j::get_i64(position, "order").unwrap_or(0) > 0
+                    {
                         let pinned = j::get_bool(position, "is_pinned");
                         if chat.is_pinned != pinned {
                             chat.is_pinned = pinned;
                             changed = true;
                         }
-                        changed
-                    })
-                {
+                    }
+                    changed
+                }) {
                     self.observer.on_chats_changed();
                 }
             }
@@ -1150,7 +1237,7 @@ impl ClientInner {
         if let Some(user_id) = user_to_fetch {
             self.send_request(
                 "getUser",
-                Map::from_iter([("user_id".to_owned(), chat_id_string(user_id))]),
+                Map::from_iter([("user_id".to_owned(), int53_value(user_id))]),
                 Pending::GetUser { user_id },
             );
         }
@@ -1309,7 +1396,7 @@ impl ClientInner {
         self.send_request(
             "searchChatMessages",
             Map::from_iter([
-                ("chat_id".to_owned(), chat_id_string(chat_id)),
+                ("chat_id".to_owned(), int53_value(chat_id)),
                 ("topic_id".to_owned(), topic_json(topic_id)),
                 ("query".to_owned(), json!(query)),
                 ("sender_id".to_owned(), Value::Null),
@@ -1337,7 +1424,7 @@ impl ClientInner {
         }
         self.send_request(
             "getChatPinnedMessage",
-            Map::from_iter([("chat_id".to_owned(), chat_id_string(chat_id))]),
+            Map::from_iter([("chat_id".to_owned(), int53_value(chat_id))]),
             Pending::GetPinnedMessage { chat_id },
         );
     }
@@ -1569,7 +1656,7 @@ impl ClientInner {
             "addMessageReaction"
         };
         let mut params = Map::from_iter([
-            ("chat_id".to_owned(), chat_id_string(chat_id)),
+            ("chat_id".to_owned(), int53_value(chat_id)),
             ("message_id".to_owned(), json!(message_id)),
             (
                 "reaction_type".to_owned(),
@@ -1603,7 +1690,7 @@ impl ClientInner {
         self.send_request(
             "sendMessage",
             Map::from_iter([
-                ("chat_id".to_owned(), chat_id_string(chat_id)),
+                ("chat_id".to_owned(), int53_value(chat_id)),
                 ("topic_id".to_owned(), topic_json(topic_id)),
                 ("reply_to".to_owned(), Value::Null),
                 ("options".to_owned(), Value::Null),
@@ -1651,7 +1738,7 @@ impl ClientInner {
                 ("chat_list".to_owned(), j::chat_list_main()),
                 ("limit".to_owned(), json!(limit)),
             ]),
-            Pending::GetChats,
+            Pending::GetChats { archived: false },
         );
         self.send_request(
             "loadChats",
@@ -1667,20 +1754,54 @@ impl ClientInner {
         if !self.is_ready() {
             return;
         }
-        let archive_list = json!({"@type": "chatListArchive"});
+        if self.archived_chats_loading.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let limit = self.archived_chat_limit();
         self.send_request(
             "loadChats",
             Map::from_iter([
-                ("chat_list".to_owned(), archive_list.clone()),
-                ("limit".to_owned(), json!(100)),
+                ("chat_list".to_owned(), json!({"@type": "chatListArchive"})),
+                ("limit".to_owned(), json!(limit)),
             ]),
-            Pending::Ignore,
+            Pending::LoadArchivedChats,
         );
+    }
+
+    fn archived_chat_limit(&self) -> i64 {
+        let state = self.state.lock().unwrap();
+        (state.chats.values().filter(|chat| chat.is_archived).count() as i64 + ARCHIVE_PAGE_SIZE)
+            .min(i32::MAX as i64)
+    }
+
+    fn request_archived_chats(&self) {
+        let limit = self.archived_chat_limit();
         self.send_request(
             "getChats",
             Map::from_iter([
-                ("chat_list".to_owned(), archive_list),
-                ("limit".to_owned(), json!(ARCHIVE_PAGE_SIZE)),
+                ("chat_list".to_owned(), json!({"@type": "chatListArchive"})),
+                ("limit".to_owned(), json!(limit)),
+            ]),
+            Pending::GetChats { archived: true },
+        );
+    }
+
+    /// Перемещает чат между основным списком и архивом.
+    pub(crate) fn set_chat_archived(&self, chat_id: i64, archived: bool) {
+        if !self.is_ready() || chat_id == 0 {
+            return;
+        }
+
+        let chat_list = if archived {
+            json!({"@type": "chatListArchive"})
+        } else {
+            j::chat_list_main()
+        };
+        self.send_request(
+            "addChatToList",
+            Map::from_iter([
+                ("chat_id".to_owned(), json!(chat_id)),
+                ("chat_list".to_owned(), chat_list),
             ]),
             Pending::Ignore,
         );
@@ -1733,7 +1854,7 @@ impl ClientInner {
         mark_read: bool,
     ) {
         let mut params = Map::from_iter([
-            ("chat_id".to_owned(), chat_id_string(chat_id)),
+            ("chat_id".to_owned(), int53_value(chat_id)),
             ("from_message_id".to_owned(), json!(from_message_id)),
             ("offset".to_owned(), json!(0)),
             ("limit".to_owned(), json!(40)),
@@ -1777,7 +1898,7 @@ impl ClientInner {
         self.send_request(
             "getForumTopics",
             Map::from_iter([
-                ("chat_id".to_owned(), chat_id_string(chat_id)),
+                ("chat_id".to_owned(), int53_value(chat_id)),
                 ("query".to_owned(), json!("")),
                 ("icon_custom_emoji_id".to_owned(), json!(0)),
                 ("exclude_open".to_owned(), json!(false)),
@@ -1804,7 +1925,7 @@ impl ClientInner {
                         .rev()
                         .filter(|message| !message.is_outgoing && message.id > 0)
                         .take(100)
-                        .map(|message| chat_id_string(message.id))
+                        .map(|message| json!(message.id))
                         .collect()
                 })
                 .unwrap_or_default()
@@ -1815,7 +1936,7 @@ impl ClientInner {
         self.send_request(
             "viewMessages",
             Map::from_iter([
-                ("chat_id".to_owned(), chat_id_string(chat_id)),
+                ("chat_id".to_owned(), int53_value(chat_id)),
                 ("message_ids".to_owned(), Value::Array(ids)),
                 // source обязателен; для топика своя вариация MessageSource.
                 ("source".to_owned(), message_source(topic_id)),
@@ -1893,7 +2014,7 @@ impl ClientInner {
         self.send_request(
             "sendMessage",
             Map::from_iter([
-                ("chat_id".to_owned(), chat_id_string(chat_id)),
+                ("chat_id".to_owned(), int53_value(chat_id)),
                 ("topic_id".to_owned(), topic_json(topic_id)),
                 ("reply_to".to_owned(), reply_to_json(reply_to_message_id)),
                 ("options".to_owned(), Value::Null),
@@ -2036,7 +2157,7 @@ impl ClientInner {
         self.send_request(
             "sendMessage",
             Map::from_iter([
-                ("chat_id".to_owned(), chat_id_string(chat_id)),
+                ("chat_id".to_owned(), int53_value(chat_id)),
                 ("topic_id".to_owned(), topic_json(topic_id)),
                 ("reply_to".to_owned(), reply_to_json(reply_to_message_id)),
                 ("options".to_owned(), Value::Null),
@@ -2054,7 +2175,7 @@ impl ClientInner {
         self.send_request(
             "editMessageText",
             Map::from_iter([
-                ("chat_id".to_owned(), chat_id_string(chat_id)),
+                ("chat_id".to_owned(), int53_value(chat_id)),
                 ("message_id".to_owned(), json!(message_id)),
                 ("reply_markup".to_owned(), Value::Null),
                 (
@@ -2086,7 +2207,7 @@ impl ClientInner {
         self.send_request(
             "deleteMessages",
             Map::from_iter([
-                ("chat_id".to_owned(), chat_id_string(chat_id)),
+                ("chat_id".to_owned(), int53_value(chat_id)),
                 ("message_ids".to_owned(), Value::Array(ids)),
                 ("revoke".to_owned(), json!(revoke)),
             ]),
@@ -2115,9 +2236,9 @@ impl ClientInner {
         self.send_request(
             "forwardMessages",
             Map::from_iter([
-                ("chat_id".to_owned(), chat_id_string(to_chat_id)),
+                ("chat_id".to_owned(), int53_value(to_chat_id)),
                 ("topic_id".to_owned(), topic_json(to_topic_id)),
-                ("from_chat_id".to_owned(), chat_id_string(from_chat_id)),
+                ("from_chat_id".to_owned(), int53_value(from_chat_id)),
                 ("message_ids".to_owned(), Value::Array(ids)),
                 ("options".to_owned(), Value::Null),
                 ("send_copy".to_owned(), json!(false)),
@@ -2223,9 +2344,9 @@ fn sort_messages(messages: &mut [MessageInfo]) {
     });
 }
 
-fn chat_id_string(id: i64) -> Value {
-    // TDLib хранит chat_id как int64 и в JSON ожидает строку.
-    Value::String(id.to_string())
+fn int53_value(id: i64) -> Value {
+    // TDLib JSON encodes int53 fields as JSON numbers.
+    json!(id)
 }
 
 /// `source` для viewMessages: история чата или история форум-топика.

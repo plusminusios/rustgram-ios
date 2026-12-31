@@ -7,7 +7,7 @@ struct ChatListView: View {
     @State private var showProfile = false
     @State private var showContacts = false
 
-    @State private var showArchive = false
+    @Binding var showArchive: Bool
     @State private var showSettings = false
     @Environment(\.rustgramAppearance) private var appearance
 
@@ -68,8 +68,19 @@ struct ChatListView: View {
                         NavigationLink(value: chat) {
                             ChatRow(chat: chat)
                         }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            Button {
+                                model.setChatArchived(chat, archived: !showArchive)
+                            } label: {
+                                Label(
+                                    showArchive ? "Из архива" : "В архив",
+                                    systemImage: showArchive ? "tray.and.arrow.up" : "archivebox"
+                                )
+                            }
+                            .tint(appearance.palette.accent)
+                        }
                         .listRowBackground(RustgramConversationRowBackground(isUnread: chat.unreadCount > 0))
-                        .listRowSeparator(appearance == .liquidMorph ? .visible : .hidden)
+                        .listRowSeparator(.visible)
                         .listRowSeparatorTint(appearance.palette.accent.opacity(0.20))
                     }
                     Button {
@@ -262,7 +273,7 @@ struct Avatar: View {
         let accent = monochrome
             ? palette.tone
             : (appearance == .liquidMorph ? (tint ?? palette.accent) : palette.accent)
-        let radius = appearance == .liquidMorph ? size / 2 : min(appearance.cornerRadius, size / 3)
+        let radius = size / 2
         let shape = RoundedRectangle(cornerRadius: radius)
         Group {
             if let image {

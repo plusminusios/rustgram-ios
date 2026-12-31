@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// Три визуальные системы Rustgram: Material You, NothingUI, Liquid Morph.
+/// Telegram-style appearance with optional legacy Rustgram theme definitions.
 ///
 /// Идентичность темы — enum (как раньше, для @AppStorage и environment);
 /// данные (палитры, радиусы, анимации, приёмы) приходят из Rust
@@ -14,15 +14,10 @@ enum RustgramAppearance: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    /// Миграция: прежние имена тем (liquidmorph/material3/dot) узнаваемы.
-    static func resolve(_ stored: String, legacyGlassEnabled: Bool) -> Self {
-        switch stored {
-        case "dot", "nothing-ui": return .nothingUi
-        case "material3", "material-you": return .materialYou
-        case "liquidmorph", "liquid-morph": return .liquidMorph
-        default:
-            return Self(rawValue: stored) ?? (legacyGlassEnabled ? .liquidMorph : .nothingUi)
-        }
+    static var allCases: [RustgramAppearance] { [.materialYou] }
+
+    static func resolve(_: String) -> Self {
+        .materialYou
     }
 
     // --- Данные темы из Rust (обновляются на старте приложения) ---
@@ -31,7 +26,6 @@ enum RustgramAppearance: String, CaseIterable, Identifiable {
     private(set) static var definitions: [String: UiThemeDefinition] = [:]
     /// Глобальные настройки внешнего вида (из Rust-конфига).
     static var animationsEnabled = true
-    static var transparencyEnabled = true
     static var accentIntensity = 1.0
 
     /// Загружает темы и параметры внешнего вида из Rust. Вызывается один раз
@@ -40,7 +34,6 @@ enum RustgramAppearance: String, CaseIterable, Identifiable {
     static func load(from settings: AppSettings) {
         let appearance = settings.appearance()
         animationsEnabled = appearance.animations
-        transparencyEnabled = appearance.transparency
         accentIntensity = appearance.accentIntensity.clamped(to: 0...1)
         var map: [String: UiThemeDefinition] = [:]
         for definition in settings.themes() {
@@ -67,9 +60,9 @@ enum RustgramAppearance: String, CaseIterable, Identifiable {
 
     var subtitle: String {
         switch self {
-        case .materialYou: return "Тон-палитры и адаптивные поверхности"
+        case .materialYou: return "Классический интерфейс Telegram"
         case .nothingUi: return "Монохром, точечная сетка, красный акцент"
-        case .liquidMorph: return "Стекло, слои и мягкий морфинг форм"
+        case .liquidMorph: return "Синие поверхности и скруглённые формы"
         }
     }
 
@@ -96,11 +89,11 @@ enum RustgramAppearance: String, CaseIterable, Identifiable {
         // Вкомпиленный запас (совпадает со встроенными темами Rust).
         switch self {
         case .materialYou:
-            return Palette(accent: 0x59418D, accentDark: 0xD6BCFF,
-                           canvas: 0xF4F0FA, canvasDark: 0x171321,
-                           surface: 0xFFFBFF, surfaceDark: 0x251E32,
-                           tone: 0xE9DDFF, toneDark: 0x403155,
-                           onAccent: 0xFFFFFF, onAccentDark: 0x17141D)
+            return Palette(accent: 0x007AFF, accentDark: 0x0A84FF,
+                           canvas: 0xFFFFFF, canvasDark: 0x000000,
+                           surface: 0xFFFFFF, surfaceDark: 0x1C1C1E,
+                           tone: 0xD9FDD3, toneDark: 0x2B5278,
+                           onAccent: 0xFFFFFF, onAccentDark: 0xFFFFFF)
         case .nothingUi:
             return Palette(accent: 0xB01B32, accentDark: 0xFF8C96,
                            canvas: 0xF2F1EF, canvasDark: 0x151515,
@@ -155,12 +148,8 @@ enum RustgramAppearance: String, CaseIterable, Identifiable {
         }
     }
 
-    var usesGlass: Bool {
-        (definition?.glass ?? (self == .liquidMorph)) && RustgramAppearance.transparencyEnabled
-    }
-
     var showsDotGrid: Bool { definition?.dotGrid ?? (self == .nothingUi) }
-    var morphsShapes: Bool { definition?.morphShapes ?? (self == .liquidMorph) }
+    var morphsShapes: Bool { false }
 
     // --- Палитра ---
 
@@ -224,7 +213,7 @@ private extension Comparable {
 }
 
 private struct RustgramAppearanceKey: EnvironmentKey {
-    static let defaultValue: RustgramAppearance = .liquidMorph
+    static let defaultValue: RustgramAppearance = .materialYou
 }
 
 extension EnvironmentValues {
@@ -239,31 +228,7 @@ struct RustgramBackdrop: View {
 
     var body: some View {
         let palette = appearance.palette
-        palette.canvas.overlay {
-            switch appearance {
-            case .liquidMorph:
-                // Слои глубины: два мягких градиента поверх стеклянных панелей.
-                ZStack {
-                    RadialGradient(colors: [palette.accent.opacity(0.20), .clear],
-                                   center: .topTrailing, startRadius: 0, endRadius: 460)
-                    RadialGradient(colors: [palette.tone.opacity(0.45), .clear],
-                                   center: .bottomLeading, startRadius: 0, endRadius: 380)
-                }
-            case .materialYou:
-                EmptyView()
-            case .nothingUi:
-                // Точечная сетка — фирменный приём NothingUI.
-                Canvas { context, size in
-                    var dots = Path()
-                    for x in stride(from: 7.0, to: size.width, by: 14) {
-                        for y in stride(from: 7.0, to: size.height, by: 14) {
-                            dots.addEllipse(in: CGRect(x: x, y: y, width: 1.5, height: 1.5))
-                        }
-                    }
-                    context.fill(dots, with: .color(.secondary.opacity(0.35)))
-                }
-            }
-        }
+        palette.canvas
         .ignoresSafeArea()
         .accessibilityHidden(true)
         .allowsHitTesting(false)
@@ -280,7 +245,7 @@ struct RustgramUnreadBadge: View {
             .foregroundStyle(appearance.palette.onAccent)
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .background(appearance.palette.accent, in: RoundedRectangle(cornerRadius: appearance.cornerRadius))
+            .background(appearance.palette.accent, in: Capsule())
             .fixedSize()
             .accessibilityLabel("Непрочитанных: \(count)")
     }
@@ -291,15 +256,7 @@ struct RustgramConversationRowBackground: View {
     let isUnread: Bool
 
     var body: some View {
-        let fill = isUnread ? appearance.palette.tone : appearance.palette.surface
-        if appearance.morphsShapes {
-            fill
-        } else {
-            RoundedRectangle(cornerRadius: appearance.cornerRadius)
-                .fill(fill)
-                .padding(.horizontal, 8)
-                .padding(.vertical, appearance == .materialYou ? 4 : 2)
-        }
+        appearance.palette.surface
     }
 }
 
@@ -317,21 +274,11 @@ struct RustgramPressStyle: ButtonStyle {
 
 private struct RustgramNavigationSurface: ViewModifier {
     @Environment(\.rustgramAppearance) private var appearance
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
         content
-            .toolbarBackground(appearance.panelStyle(reduceTransparency: reduceTransparency), for: .navigationBar)
+            .toolbarBackground(appearance.palette.surface, for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
-    }
-}
-
-extension RustgramAppearance {
-    func panelStyle(reduceTransparency: Bool) -> AnyShapeStyle {
-        if usesGlass && !reduceTransparency {
-            return AnyShapeStyle(.regularMaterial)
-        }
-        return AnyShapeStyle(palette.surface)
     }
 }
 
