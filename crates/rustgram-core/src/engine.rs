@@ -837,9 +837,23 @@ impl ClientInner {
                 self.observer.on_chats_changed();
                 return;
             }
-            Some(Pending::CreateBasicGroupChat | Pending::GetCreatedChat { .. }) => {
+            Some(Pending::CreateBasicGroupChat) => {
                 self.observer
                     .on_error(format!("Не удалось создать группу: {message}"));
+                return;
+            }
+            Some(Pending::GetCreatedChat { invite_failures }) => {
+                let invite_result = if invite_failures.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        ". Не удалось добавить участников: {}",
+                        invite_failures.join(", ")
+                    )
+                };
+                self.observer.on_error(format!(
+                    "Группа создана, но не удалось загрузить её данные (TDLib {code}: {message}){invite_result}"
+                ));
                 return;
             }
             Some(Pending::AddChatMembers {

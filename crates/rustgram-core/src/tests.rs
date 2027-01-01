@@ -1538,6 +1538,43 @@ fn group_creation_failure_is_reported_to_the_observer() {
 }
 
 #[test]
+fn created_group_chat_lookup_failure_is_not_reported_as_creation_failure() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+
+    client.create_basic_group_chat("Группа".to_owned(), vec![7]);
+    let create = transport
+        .wait_for_request("createNewBasicGroupChat")
+        .expect("создание группы должно вызывать TDLib");
+    transport.push(json!({
+        "@type": "createdBasicGroupChat",
+        "@extra": create["@extra"].clone(),
+        "chat_id": "-1001234567890",
+        "failed_to_add_members": {
+            "@type": "failedToAddMembers",
+            "failed_to_add_members": [{"@type": "failedToAddMember", "user_id": 7}]
+        }
+    }));
+
+    let get_chat = transport
+        .wait_for_request("getChat")
+        .expect("после создания нужно загрузить данные чата");
+    transport.push(json!({
+        "@type": "error",
+        "@extra": get_chat["@extra"].clone(),
+        "code": 500,
+        "message": "INTERNAL"
+    }));
+
+    let error = wait_until(|| observer.snapshot().errors.into_iter().next())
+        .expect("ошибка загрузки созданного чата должна попасть в observer");
+    assert!(error.contains("Группа создана"));
+    assert!(error.contains("не удалось загрузить её данные"));
+    assert!(error.contains("ID 7"));
+    assert!(!error.contains("Не удалось создать группу"));
+}
+
+#[test]
 fn chat_refresh_without_last_message_preserves_cached_message_id() {
     let (client, transport, observer) = setup();
     complete_login(&transport, &observer);
