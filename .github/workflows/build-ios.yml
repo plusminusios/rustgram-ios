@@ -65,6 +65,51 @@ jobs:
             target
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
+      - name: Create Telegram API configuration
+        env:
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import plistlib
+          from pathlib import Path
+
+          raw_api_id = os.environ.get("TELEGRAM_API_ID", "")
+          try:
+              api_id = int(raw_api_id)
+          except ValueError:
+              api_id = 0
+
+          api_hash = os.environ.get("TELEGRAM_API_HASH", "").strip()
+          path = Path("ios/Rustgram/Telegram-Config.plist")
+          if raw_api_id or api_hash:
+              if not 0 < api_id <= 2147483647 or not api_hash:
+                  raise SystemExit(
+                      "Both TELEGRAM_API_ID and TELEGRAM_API_HASH secrets are required"
+                  )
+
+          if api_id > 0 and api_hash:
+              config = {"API_ID": api_id, "API_HASH": api_hash}
+              with path.open("wb") as output:
+                  plistlib.dump(config, output)
+          elif not path.is_file():
+              raise SystemExit(
+                  "Configure TELEGRAM_API_ID and TELEGRAM_API_HASH secrets, "
+                  "or provide Telegram-Config.plist in the checkout"
+              )
+          else:
+              try:
+                  with path.open("rb") as source:
+                      config = plistlib.load(source)
+                  existing_api_id = int(config.get("API_ID", 0))
+                  existing_api_hash = str(config.get("API_HASH", "")).strip()
+              except (OSError, ValueError, TypeError, plistlib.InvalidFileException):
+                  raise SystemExit("Telegram-Config.plist is invalid") from None
+              if not 0 < existing_api_id <= 2147483647 or not existing_api_hash:
+                  raise SystemExit("Telegram-Config.plist must contain a valid API_ID and API_HASH")
+          PY
+
       - name: Generate Xcode project via XcodeGen
         run: |
           command -v xcodegen >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen

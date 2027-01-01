@@ -119,6 +119,10 @@ impl TelegramClient {
         self.inner.chats()
     }
 
+    pub fn search_chats(&self, query: String) -> Vec<ChatInfo> {
+        self.inner.search_chats(query)
+    }
+
     /// Запросить ещё чаты (TDLib сам решает, сколько вернуть за раз).
     pub fn load_chats(&self) {
         self.inner.load_chats();
@@ -145,12 +149,24 @@ impl TelegramClient {
         self.inner.set_chat_marked_as_unread(chat_id, marked);
     }
 
+    pub fn toggle_chat_read(&self, chat_id: i64) {
+        self.inner.toggle_chat_read(chat_id);
+    }
+
     pub fn delete_chat_history(&self, chat_id: i64, revoke: bool) {
         self.inner.delete_chat_history(chat_id, revoke);
     }
 
     pub fn leave_chat(&self, chat_id: i64) {
         self.inner.leave_chat(chat_id);
+    }
+
+    pub fn add_chat_members(&self, chat_id: i64, user_ids: Vec<i64>) {
+        self.inner.add_chat_members(chat_id, user_ids);
+    }
+
+    pub fn load_chat_invite_permissions(&self, chat_id: i64) {
+        self.inner.load_chat_invite_permissions(chat_id);
     }
 
     pub fn read_chat_from_list(&self, chat_id: i64) {
@@ -189,6 +205,10 @@ impl TelegramClient {
 
     pub fn contacts(&self) -> Vec<UserInfo> {
         self.inner.contacts()
+    }
+
+    pub fn search_contacts(&self, query: String, excluded_user_id: i64) -> Vec<UserInfo> {
+        self.inner.search_contacts(query, excluded_user_id)
     }
 
     pub fn load_contacts(&self) {
@@ -269,6 +289,30 @@ impl TelegramClient {
     ) {
         self.inner
             .send_message(chat_id, topic_id, text, reply_to_message_id);
+    }
+
+    pub fn send_or_edit_message(
+        &self,
+        chat_id: i64,
+        topic_id: i32,
+        text: String,
+        reply_to_message_id: i64,
+        edit_message_id: i64,
+    ) -> bool {
+        if !self.inner.is_ready() || chat_id == 0 || text.trim().is_empty() {
+            return false;
+        }
+        if edit_message_id > 0 {
+            self.inner.edit_message_text(chat_id, edit_message_id, text);
+        } else {
+            self.inner
+                .send_message(chat_id, topic_id, text, reply_to_message_id);
+        }
+        true
+    }
+
+    pub fn submit_authorization_input(&self, input: String) -> bool {
+        self.inner.submit_authorization_input(input)
     }
 
     /// Отправить фото из локального файла (путь доступен приложению).
@@ -589,6 +633,11 @@ impl TelegramClient {
 #[uniffi::export]
 pub fn normalize_phone(phone: String) -> Option<String> {
     json::normalize_phone(&phone)
+}
+
+#[uniffi::export]
+pub fn normalize_group_title(title: String) -> Option<String> {
+    json::normalize_group_title(&title)
 }
 
 impl TelegramClient {

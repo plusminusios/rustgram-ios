@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>API_ID</key>
-	<integer>YOUR_API_ID_HERE</integer>
+	<integer>0</integer>
 	<key>API_HASH</key>
 	<string>YOUR_API_HASH_HERE</string>
 </dict>

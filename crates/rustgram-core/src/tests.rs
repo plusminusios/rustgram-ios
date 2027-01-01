@@ -489,6 +489,63 @@ fn invalid_phone_shows_error_and_is_not_sent() {
 }
 
 #[test]
+fn submit_authorization_input_dispatches_by_state_and_normalizes_registration() {
+    let (client, transport, observer) = setup();
+
+    transport.push(auth_update("authorizationStateWaitPhoneNumber"));
+    assert!(
+        wait_until(|| (client.authorization_state() == AuthState::WaitPhoneNumber).then_some(()))
+            .is_some()
+    );
+    assert!(client.submit_authorization_input("8 (999) 123-45-67".to_owned()));
+    let phone = transport
+        .wait_for_request("setAuthenticationPhoneNumber")
+        .expect("номер должен отправляться через общий auth API");
+    assert_eq!(phone["phone_number"], "+79991234567");
+
+    transport.push(auth_update("authorizationStateWaitRegistration"));
+    assert!(
+        wait_until(|| (client.authorization_state() == AuthState::WaitRegistration).then_some(()))
+            .is_some()
+    );
+    assert!(client.submit_authorization_input("  Анна   Иванова  ".to_owned()));
+    let registration = transport
+        .wait_for_request("registerUser")
+        .expect("имя должно отправляться через общий auth API");
+    assert_eq!(registration["first_name"], "Анна");
+    assert_eq!(registration["last_name"], "Иванова");
+
+    assert!(!client.submit_authorization_input("   ".to_owned()));
+    assert!(observer.snapshot().errors.is_empty());
+}
+
+#[test]
+fn send_or_edit_message_reports_only_dispatched_operations() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+
+    assert!(!client.send_or_edit_message(42, 0, "  ".to_owned(), 0, 0));
+    assert!(!client.send_or_edit_message(0, 0, "text".to_owned(), 0, 0));
+    assert!(transport.requests_named("sendMessage").is_empty());
+
+    assert!(client.send_or_edit_message(42, 3, "hello".to_owned(), 77, 0));
+    let send = transport
+        .wait_for_request("sendMessage")
+        .expect("текст должен отправляться");
+    assert_eq!(send["chat_id"], 42);
+    assert_eq!(send["topic_id"]["forum_topic_id"], 3);
+    assert_eq!(send["reply_to"]["message_id"], 77);
+    assert_eq!(send["input_message_content"]["text"]["text"], "hello");
+
+    assert!(client.send_or_edit_message(42, 3, "edited".to_owned(), 0, 99));
+    let edit = transport
+        .wait_for_request("editMessageText")
+        .expect("редактирование должно отправляться");
+    assert_eq!(edit["message_id"], 99);
+    assert_eq!(edit["input_message_content"]["text"]["text"], "edited");
+}
+
+#[test]
 fn closing_state_is_not_treated_as_final_closed() {
     let (_client, transport, observer) = setup();
     transport.push(auth_update("authorizationStateClosing"));
@@ -523,6 +580,76 @@ fn closed_state_stops_the_worker() {
         wait_until(|| transport.closed.load(Ordering::Relaxed).then_some(())).is_some(),
         "после окончательного Closed транспорт должен быть закрыт"
     );
+}
+
+#[test]
+fn logout_clears_account_cache_and_ignores_pending_searches() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+
+    transport.push(json!({
+        "@type": "updateNewChat",
+        "chat": chat(42, "Аккаунт до выхода", 10)
+    }));
+    assert!(wait_until(|| (!client.chats().is_empty()).then_some(())).is_some());
+
+    client.search_chat_messages(42, 0, "запрос до выхода".to_owned());
+    let search = transport
+        .wait_for_request("searchChatMessages")
+        .expect("поиск до выхода должен отправиться");
+    transport.push(json!({
+        "@type": "messages",
+        "@extra": search["@extra"],
+        "total_count": 1,
+        "messages": [message(91, 42, "результат до выхода", false)]
+    }));
+    assert!(wait_until(|| (!client.search_results().is_empty()).then_some(())).is_some());
+
+    client.search_chat_messages(42, 0, "ожидающий запрос".to_owned());
+    let stale_search = transport
+        .requests_named("searchChatMessages")
+        .last()
+        .cloned()
+        .expect("запрос должен оставаться активным во время выхода");
+    transport.push(auth_update("authorizationStateLoggingOut"));
+    assert!(
+        wait_until(|| { (client.authorization_state() == AuthState::LoggingOut).then_some(()) })
+            .is_some()
+    );
+    assert!(client.chats().is_empty());
+    assert!(client.search_results().is_empty());
+    transport.push(json!({
+        "@type": "updateNewChat",
+        "chat": chat(77, "Устаревшее обновление", 20)
+    }));
+    thread::sleep(Duration::from_millis(50));
+    assert!(client.chats().is_empty());
+
+    // An outstanding response during logout must not restore previous-account data.
+    transport.push(json!({
+        "@type": "messages",
+        "@extra": stale_search["@extra"],
+        "total_count": 1,
+        "messages": [message(92, 42, "устаревший результат", false)]
+    }));
+    transport.push(json!({
+        "@type": "error",
+        "@extra": stale_search["@extra"],
+        "code": 400,
+        "message": "CHAT_ID_INVALID"
+    }));
+    thread::sleep(Duration::from_millis(50));
+    assert!(client.search_results().is_empty());
+    assert!(observer.snapshot().errors.is_empty());
+
+    transport.push(auth_update("authorizationStateWaitPhoneNumber"));
+    assert!(
+        wait_until(|| {
+            (client.authorization_state() == AuthState::WaitPhoneNumber).then_some(())
+        })
+        .is_some()
+    );
+    assert!(client.chats().is_empty());
 }
 
 #[test]
@@ -583,6 +710,61 @@ fn set_tdlib_parameters_error_does_not_auto_retry() {
     );
     thread::sleep(Duration::from_millis(150));
     assert_eq!(transport.requests_named("setTdlibParameters").len(), 1);
+}
+
+#[test]
+fn message_search_ignores_outdated_responses_and_cleared_queries() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+
+    client.search_chat_messages(42, 0, "старый".to_owned());
+    client.search_chat_messages(42, 0, "новый".to_owned());
+    let requests = transport.requests_named("searchChatMessages");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["query"], "старый");
+    assert_eq!(requests[1]["query"], "новый");
+
+    transport.push(json!({
+        "@type": "messages",
+        "@extra": requests[1]["@extra"],
+        "total_count": 1,
+        "messages": [message(22, 42, "новый результат", false)]
+    }));
+    assert!(
+        wait_until(|| {
+            client
+                .search_results()
+                .first()
+                .filter(|result| result.text == "новый результат")
+                .cloned()
+        })
+        .is_some()
+    );
+
+    transport.push(json!({
+        "@type": "messages",
+        "@extra": requests[0]["@extra"],
+        "total_count": 1,
+        "messages": [message(11, 42, "старый результат", false)]
+    }));
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(client.search_results()[0].text, "новый результат");
+
+    client.search_chat_messages(42, 0, "будет очищен".to_owned());
+    let cleared_request = transport
+        .requests_named("searchChatMessages")
+        .last()
+        .cloned()
+        .unwrap();
+    client.search_chat_messages(42, 0, String::new());
+    transport.push(json!({
+        "@type": "messages",
+        "@extra": cleared_request["@extra"],
+        "total_count": 1,
+        "messages": [message(33, 42, "после очистки", false)]
+    }));
+    thread::sleep(Duration::from_millis(50));
+    assert!(client.search_results().is_empty());
 }
 
 #[test]
@@ -880,17 +1062,329 @@ fn chat_parsing_exposes_history_and_group_permissions() {
     let mut value = chat(-1001234567890, "Группа", 1);
     value["type"] =
         json!({"@type": "chatTypeSupergroup", "supergroup_id": 123, "is_channel": false});
+    value["permissions"] = json!({"can_invite_users": true});
     value["can_be_deleted_only_for_self"] = json!(true);
     value["can_be_deleted_for_all_users"] = json!(false);
 
     let parsed = crate::json::parse_chat(&value);
     assert!(parsed.can_leave);
+    assert!(!parsed.is_basic_group);
+    assert!(parsed.can_invite_users);
     assert!(parsed.can_be_deleted_only_for_self);
     assert!(!parsed.can_be_deleted_for_all_users);
 
     value["type"] = json!({"@type": "chatTypePrivate", "user_id": 7});
     let parsed = crate::json::parse_chat(&value);
     assert!(!parsed.can_leave);
+    assert!(!parsed.is_basic_group);
+}
+
+#[test]
+fn adding_supergroup_members_uses_batches_and_reports_partial_failures() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+    transport.push(json!({"@type": "updateUser", "user": {
+        "@type": "user", "id": 20, "first_name": "Иван", "last_name": "Петров"
+    }}));
+
+    let mut group = chat(-1001234567890, "Группа", 1);
+    group["type"] =
+        json!({"@type": "chatTypeSupergroup", "supergroup_id": 123, "is_channel": false});
+    transport.push(json!({"@type": "updateNewChat", "chat": group}));
+    assert!(wait_until(|| client.chats().first().cloned()).is_some());
+
+    client.load_chat_invite_permissions(-1001234567890);
+    let status_request = transport
+        .wait_for_request("getSupergroup")
+        .expect("права нужно получить из статуса супергруппы");
+    assert_eq!(status_request["supergroup_id"], 123);
+    transport.push(json!({
+        "@type": "supergroup",
+        "@extra": status_request["@extra"].clone(),
+        "status": {
+            "@type": "chatMemberStatusAdministrator",
+            "can_be_edited": false,
+            "rights": {"@type": "chatAdministratorRights", "can_invite_users": true}
+        }
+    }));
+    assert!(wait_until(|| client.chats()[0].can_invite_users.then_some(())).is_some());
+
+    let mut user_ids = (1..=21).collect::<Vec<i64>>();
+    user_ids.extend([7, 0, -8]);
+    client.add_chat_members(-1001234567890, user_ids);
+    let requests = wait_until(|| {
+        let requests = transport.requests_named("addChatMembers");
+        (requests.len() == 2).then_some(requests)
+    })
+    .expect("участники супергруппы должны добавляться пакетами по 20");
+    assert_eq!(requests[0]["chat_id"], -1001234567890_i64);
+    assert_eq!(requests[0]["user_ids"].as_array().unwrap().len(), 20);
+    assert_eq!(requests[1]["user_ids"], json!([21]));
+
+    transport.push(json!({
+        "@type": "failedToAddMembers",
+        "@extra": requests[0]["@extra"].clone(),
+        "failed_to_add_members": [{"@type": "failedToAddMember", "user_id": 20}]
+    }));
+    transport.push(json!({
+        "@type": "failedToAddMembers",
+        "@extra": requests[1]["@extra"].clone(),
+        "failed_to_add_members": [{"@type": "failedToAddMember", "user_id": 21}]
+    }));
+    let error = wait_until(|| observer.snapshot().errors.into_iter().next())
+        .expect("частичный отказ должен быть показан пользователю");
+    assert!(error.contains("Иван Петров (ID 20)"));
+    assert!(error.contains("21"));
+}
+
+#[test]
+fn adding_basic_group_members_uses_single_member_requests() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+
+    let mut group = chat(-1001234567890, "Группа", 1);
+    group["type"] = json!({"@type": "chatTypeBasicGroup", "basic_group_id": 12});
+    transport.push(json!({"@type": "updateNewChat", "chat": group}));
+    assert!(wait_until(|| client.chats().first().cloned()).is_some());
+
+    client.load_chat_invite_permissions(-1001234567890);
+    let status_request = transport
+        .wait_for_request("getBasicGroup")
+        .expect("права нужно получить из статуса обычной группы");
+    assert_eq!(status_request["basic_group_id"], 12);
+    transport.push(json!({
+        "@type": "basicGroup",
+        "@extra": status_request["@extra"].clone(),
+        "status": {
+            "@type": "chatMemberStatusAdministrator",
+            "can_be_edited": false
+        }
+    }));
+    assert!(wait_until(|| client.chats()[0].can_invite_users.then_some(())).is_some());
+
+    client.add_chat_members(-1001234567890, vec![9, 7, 9]);
+    let request = transport
+        .wait_for_request("addChatMember")
+        .expect("в обычную группу вызывается addChatMember");
+    assert_eq!(request["chat_id"], -1001234567890_i64);
+    assert_eq!(request["user_id"], 7);
+    assert_eq!(request["forward_limit"], 0);
+    let requests = transport.requests_named("addChatMember");
+    assert_eq!(requests.len(), 2);
+    transport.push(json!({
+        "@type": "error",
+        "@extra": requests[0]["@extra"].clone(),
+        "code": 400,
+        "message": "USER_PRIVACY_RESTRICTED"
+    }));
+    transport.push(json!({
+        "@type": "updateChatTitle",
+        "chat_id": -1001234567890_i64,
+        "title": "Группа после ошибки"
+    }));
+    assert!(
+        wait_until(|| {
+            (client.chats()[0].title == "Группа после ошибки").then_some(())
+        })
+        .is_some()
+    );
+    assert!(observer.snapshot().errors.is_empty());
+
+    transport.push(json!({
+        "@type": "failedToAddMembers",
+        "@extra": requests[1]["@extra"].clone(),
+        "failed_to_add_members": [{"@type": "failedToAddMember", "user_id": 9}]
+    }));
+    let error = wait_until(|| observer.snapshot().errors.into_iter().next())
+        .expect("все результаты обычной группы должны попасть в один итог");
+    assert!(error.contains("USER_PRIVACY_RESTRICTED"));
+    assert!(error.contains("ID 9"));
+}
+
+#[test]
+fn adding_channel_members_uses_batches_of_one_hundred() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+
+    let mut channel = chat(-1001234567890, "Канал", 1);
+    channel["type"] =
+        json!({"@type": "chatTypeSupergroup", "supergroup_id": 123, "is_channel": true});
+    transport.push(json!({"@type": "updateNewChat", "chat": channel}));
+    assert!(wait_until(|| client.chats().first().cloned()).is_some());
+    client.load_chat_invite_permissions(-1001234567890);
+    let status_request = transport
+        .wait_for_request("getSupergroup")
+        .expect("права канала должны быть загружены из статуса супергруппы");
+    transport.push(json!({
+        "@type": "supergroup",
+        "@extra": status_request["@extra"].clone(),
+        "status": {
+            "@type": "chatMemberStatusAdministrator",
+            "can_be_edited": false,
+            "rights": {"@type": "chatAdministratorRights", "can_invite_users": true}
+        }
+    }));
+    assert!(wait_until(|| client.chats()[0].can_invite_users.then_some(())).is_some());
+
+    client.add_chat_members(-1001234567890, (1..=101).collect());
+    let requests = wait_until(|| {
+        let requests = transport.requests_named("addChatMembers");
+        (requests.len() == 2).then_some(requests)
+    })
+    .expect("участники канала должны добавляться пакетами по 100");
+    assert_eq!(requests[0]["user_ids"].as_array().unwrap().len(), 100);
+    assert_eq!(requests[1]["user_ids"], json!([101]));
+
+    for request in requests {
+        transport.push(json!({
+            "@type": "failedToAddMembers",
+            "@extra": request["@extra"].clone(),
+            "failed_to_add_members": []
+        }));
+    }
+    assert!(wait_until(|| { (observer.snapshot().chats_changed > 0).then_some(()) }).is_some());
+}
+
+#[test]
+fn group_invite_rights_override_default_chat_permissions() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+
+    let mut group = chat(-1001234567890, "Группа", 1);
+    group["type"] =
+        json!({"@type": "chatTypeSupergroup", "supergroup_id": 123, "is_channel": false});
+    group["permissions"] = json!({"can_invite_users": false});
+    transport.push(json!({"@type": "updateNewChat", "chat": group}));
+    assert!(wait_until(|| client.chats().first().cloned()).is_some());
+    client.load_chat_invite_permissions(-1001234567890);
+    let status_request = transport
+        .wait_for_request("getSupergroup")
+        .expect("членство группы должно быть проверено");
+    transport.push(json!({
+        "@type": "supergroup",
+        "@extra": status_request["@extra"].clone(),
+        "status": {
+            "@type": "chatMemberStatusAdministrator",
+            "can_be_edited": false,
+            "rights": {"@type": "chatAdministratorRights", "can_invite_users": true}
+        }
+    }));
+    assert!(wait_until(|| client.chats()[0].can_invite_users.then_some(())).is_some());
+
+    transport.push(json!({
+        "@type": "updateChatPermissions",
+        "chat_id": -1001234567890_i64,
+        "permissions": {"@type": "chatPermissions", "can_invite_users": false}
+    }));
+    transport.push(json!({
+        "@type": "updateChatTitle",
+        "chat_id": -1001234567890_i64,
+        "title": "Группа обновлена"
+    }));
+    assert!(
+        wait_until(|| {
+            (client.chats()[0].title == "Группа обновлена").then_some(())
+        })
+        .is_some()
+    );
+
+    client.add_chat_members(-1001234567890, vec![7]);
+    assert!(transport.wait_for_request("addChatMembers").is_some());
+}
+
+#[test]
+fn group_invite_permission_updates_refresh_the_status() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+
+    let me_request = transport
+        .wait_for_request("getMe")
+        .expect("TDLib должен запросить текущего пользователя");
+    transport.push(json!({
+        "@type": "user",
+        "@extra": me_request["@extra"].clone(),
+        "id": 7,
+        "first_name": "Аня",
+        "last_name": "Петрова"
+    }));
+    assert!(wait_until(|| (client.me().is_some()).then_some(())).is_some());
+
+    let mut group = chat(-1001234567890, "Группа", 1);
+    group["type"] =
+        json!({"@type": "chatTypeSupergroup", "supergroup_id": 123, "is_channel": false});
+    transport.push(json!({"@type": "updateNewChat", "chat": group}));
+    assert!(wait_until(|| client.chats().first().cloned()).is_some());
+    client.load_chat_invite_permissions(-1001234567890);
+    let first_status = transport
+        .wait_for_request("getSupergroup")
+        .expect("первый статус группы должен быть загружен");
+    transport.push(json!({
+        "@type": "supergroup",
+        "@extra": first_status["@extra"].clone(),
+        "status": {
+            "@type": "chatMemberStatusAdministrator",
+            "can_be_edited": false,
+            "rights": {"@type": "chatAdministratorRights", "can_invite_users": true}
+        }
+    }));
+    assert!(wait_until(|| client.chats()[0].can_invite_users.then_some(())).is_some());
+
+    transport.push(json!({
+        "@type": "updateChatMember",
+        "chat_id": -1001234567890_i64,
+        "new_chat_member": {
+            "@type": "chatMember",
+            "member_id": {"@type": "messageSenderUser", "user_id": 99},
+            "status": {"@type": "chatMemberStatusLeft"}
+        }
+    }));
+    assert!(
+        wait_until(|| { (transport.requests_named("getSupergroup").len() == 1).then_some(()) })
+            .is_some()
+    );
+
+    transport.push(json!({
+        "@type": "updateChatMember",
+        "chat_id": -1001234567890_i64,
+        "new_chat_member": {
+            "@type": "chatMember",
+            "member_id": {"@type": "messageSenderUser", "user_id": 7},
+            "status": {"@type": "chatMemberStatusAdministrator"}
+        }
+    }));
+    let refreshed_status = wait_until(|| {
+        let requests = transport.requests_named("getSupergroup");
+        (requests.len() == 2).then(|| requests[1].clone())
+    })
+    .expect("изменение статуса текущего пользователя должно обновить права");
+    assert_eq!(refreshed_status["supergroup_id"], 123);
+    assert!(!client.chats()[0].can_invite_users);
+}
+
+#[test]
+fn group_member_updates_do_not_assume_unknown_user_is_me() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+
+    let mut group = chat(-1001234567890, "Группа", 1);
+    group["type"] =
+        json!({"@type": "chatTypeSupergroup", "supergroup_id": 123, "is_channel": false});
+    transport.push(json!({"@type": "updateNewChat", "chat": group}));
+    assert!(wait_until(|| client.chats().first().cloned()).is_some());
+
+    transport.push(json!({
+        "@type": "updateChatMember",
+        "chat_id": -1001234567890_i64,
+        "new_chat_member": {
+            "@type": "chatMember",
+            "member_id": {"@type": "messageSenderUser", "user_id": 99},
+            "status": {"@type": "chatMemberStatusAdministrator"}
+        }
+    }));
+    thread::sleep(Duration::from_millis(50));
+    assert!(transport.requests_named("getSupergroup").is_empty());
+    assert!(!client.chats()[0].can_invite_users);
+    assert!(observer.snapshot().errors.is_empty());
 }
 
 #[test]
@@ -944,23 +1438,38 @@ fn chat_history_actions_use_tdlib_delete_and_leave_requests() {
 }
 
 #[test]
-fn group_creation_uses_selected_contacts_and_returns_created_chat() {
+fn group_creation_returns_chat_and_reports_failed_invites() {
     let (client, transport, observer) = setup();
     complete_login(&transport, &observer);
+    let me_request = transport
+        .wait_for_request("getMe")
+        .expect("после входа должен загружаться текущий пользователь");
+    transport.push(json!({
+        "@type": "user",
+        "@extra": me_request["@extra"].clone(),
+        "id": 9,
+        "first_name": "Аня"
+    }));
+    assert!(wait_until(|| client.me().map(|_| ())).is_some());
 
     client.create_basic_group_chat(" Новая группа ".to_owned(), vec![9, 7, 9, -1]);
     let create = transport
         .wait_for_request("createNewBasicGroupChat")
         .expect("создание группы должно вызывать TDLib");
     assert_eq!(create["title"], "Новая группа");
-    assert_eq!(create["user_ids"], json!([7, 9]));
+    assert_eq!(create["user_ids"], json!([7]));
     assert_eq!(create["message_auto_delete_time"], 0);
 
     transport.push(json!({
         "@type": "createdBasicGroupChat",
         "@extra": create["@extra"].clone(),
         "chat_id": "-1001234567890",
-        "failed_to_add_members": {"@type": "failedToAddMembers", "failed_to_add_members": []}
+        "failed_to_add_members": {
+            "@type": "failedToAddMembers",
+            "failed_to_add_members": [
+                {"@type": "failedToAddMember", "user_id": 9}
+            ]
+        }
     }));
     let get_chat = transport
         .wait_for_request("getChat")
@@ -981,7 +1490,29 @@ fn group_creation_uses_selected_contacts_and_returns_created_chat() {
     assert!(
         wait_until(|| { observer.snapshot().created_group_chats.into_iter().next() }).is_some()
     );
+    let error = wait_until(|| observer.snapshot().errors.into_iter().next())
+        .expect("ошибка приглашения должна быть показана после создания чата");
+    assert!(error.contains("Группа создана"));
+    assert!(error.contains("ID 9"));
     assert!(!client.chats().is_empty());
+}
+
+#[test]
+fn group_creation_allows_two_hundred_invitees_and_rejects_more() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+
+    client.create_basic_group_chat("Группа на 200 человек".to_owned(), (1..=200).collect());
+    let create = transport
+        .wait_for_request("createNewBasicGroupChat")
+        .expect("TDLib допускает 200 приглашённых в обычную группу");
+    assert_eq!(create["user_ids"].as_array().map(Vec::len), Some(200));
+
+    client.create_basic_group_chat("Слишком большая группа".to_owned(), (1..=201).collect());
+    assert_eq!(transport.requests_named("createNewBasicGroupChat").len(), 1);
+    let error = wait_until(|| observer.snapshot().errors.into_iter().next())
+        .expect("превышение лимита должно объясняться пользователю");
+    assert!(error.contains("не более 200"));
 }
 
 #[test]
@@ -2162,6 +2693,23 @@ fn contacts_resolve_numeric_user_ids_and_open_the_returned_chat() {
         contacts.iter().map(|user| user.id).collect::<Vec<_>>(),
         [43, 42]
     );
+    assert_eq!(
+        client
+            .search_contacts("АННА".to_owned(), 0)
+            .iter()
+            .map(|user| user.id)
+            .collect::<Vec<_>>(),
+        [42]
+    );
+    assert_eq!(
+        client
+            .search_contacts(String::new(), 42)
+            .iter()
+            .map(|user| user.id)
+            .collect::<Vec<_>>(),
+        [43]
+    );
+    assert!(client.search_contacts("@".to_owned(), 0).is_empty());
     assert_eq!(transport.requests_named("getUser").len(), 1);
 
     client.create_private_chat(43);

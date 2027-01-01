@@ -487,6 +487,7 @@ struct ChatView: View {
             do {
                 // Prefer file representation to avoid loading large videos into memory.
                 if let file = try await item.loadTransferable(type: PickedFile.self) {
+                    defer { try? FileManager.default.removeItem(at: file.url) }
                     let ext = file.url.pathExtension.isEmpty
                         ? (item.supportedContentTypes.first?.preferredFilenameExtension ?? "mov")
                         : file.url.pathExtension

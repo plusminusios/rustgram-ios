@@ -30,6 +30,7 @@ struct ChatProfileView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.rustgramAppearance) private var appearance
     @State private var showGifts = false
+    @State private var showInviteMembers = false
     @State private var pendingAction: ChatProfileAction?
 
     private var currentChat: ChatInfo {
@@ -85,6 +86,13 @@ struct ChatProfileView: View {
                 || currentChat.canBeDeletedOnlyForSelf || currentChat.canBeDeletedForAllUsers
                 || currentChat.canLeave {
                 Section("Действия") {
+                    if currentChat.canLeave && currentChat.canInviteUsers {
+                        Button {
+                            showInviteMembers = true
+                        } label: {
+                            Label("Добавить участников", systemImage: "person.badge.plus")
+                        }
+                    }
                     if currentChat.order != 0 {
                         Button {
                             model.setChatPinned(currentChat, isPinned: !currentChat.isPinned)
@@ -148,6 +156,11 @@ struct ChatProfileView: View {
         .navigationTitle("Профиль")
         .navigationBarTitleDisplayMode(.inline)
         .rustgramNavigationSurface()
+        .sheet(isPresented: $showInviteMembers) {
+            NavigationStack {
+                InviteMembersView(model: model, chat: currentChat)
+            }
+        }
         .confirmationDialog(
             pendingAction?.title ?? "Действие с чатом",
             isPresented: Binding(
@@ -194,6 +207,7 @@ struct ChatProfileView: View {
                 Button("Закрыть") { dismiss() }
             }
         }
+        .task { model.loadChatInvitePermissions(currentChat) }
     }
 
     private var leaveActionTitle: String {

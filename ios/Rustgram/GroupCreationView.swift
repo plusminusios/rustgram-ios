@@ -69,10 +69,7 @@ struct GroupCreationView: View {
                     model.createBasicGroupChat(title: title, userIds: Array(selectedUserIds))
                     dismiss()
                 }
-                .disabled(
-                    title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        || title.unicodeScalars.count > 128
-                )
+                .disabled(normalizeGroupTitle(title: title) == nil)
             }
         }
         .task { model.loadContacts() }

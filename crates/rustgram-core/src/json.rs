@@ -106,6 +106,22 @@ pub fn normalize_phone(raw: &str) -> Option<String> {
     Some(format!("+{digits}"))
 }
 
+pub fn normalize_group_title(raw: &str) -> Option<String> {
+    let title = raw.trim();
+    (!title.is_empty() && title.chars().count() <= 128).then(|| title.to_owned())
+}
+
+pub fn normalize_username(raw: &str) -> String {
+    raw.trim().trim_start_matches('@').to_owned()
+}
+
+pub fn registration_name_parts(raw: &str) -> Option<(String, String)> {
+    let mut parts = raw.split_whitespace();
+    let first_name = parts.next()?.to_owned();
+    let last_name = parts.collect::<Vec<_>>().join(" ");
+    Some((first_name, last_name))
+}
+
 /// Текст, который нужно показать пользователю в текущем состоянии.
 pub fn auth_hint(state: &Value) -> String {
     let state = state.get("authorization_state").unwrap_or(state);
@@ -389,6 +405,18 @@ pub fn parse_chat(value: &Value) -> ChatInfo {
                 .and_then(|kind| kind.get("is_channel"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+        is_basic_group: chat_type == "chatTypeBasicGroup",
+        group_id: value
+            .get("type")
+            .and_then(|kind| match chat_type {
+                "chatTypeBasicGroup" => get_i64(kind, "basic_group_id"),
+                "chatTypeSupergroup" => get_i64(kind, "supergroup_id"),
+                _ => None,
+            })
+            .unwrap_or(0),
+        can_invite_users: value
+            .get("permissions")
+            .is_some_and(|permissions| get_bool(permissions, "can_invite_users")),
         is_forum: get_bool(value, "view_as_topics"),
         photo_path,
         photo_file_id,

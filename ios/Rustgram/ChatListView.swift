@@ -19,10 +19,8 @@ struct ChatListView: View {
         let source = showArchive ? model.archivedChats : model.mainChats
         let query = searchQuery
         guard !query.isEmpty else { return source }
-        return source.filter { chat in
-            chat.title.localizedCaseInsensitiveContains(query)
-                || (chat.lastMessage?.localizedCaseInsensitiveContains(query) ?? false)
-        }
+        let matchingIds = Set(model.searchChats(query: query).map(\.id))
+        return source.filter { matchingIds.contains($0.id) }
     }
 
     private var profileTitle: String {

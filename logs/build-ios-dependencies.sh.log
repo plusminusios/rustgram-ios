@@ -122,3 +122,144 @@ warning: unused import: `CStr`
 
 warning: `tg-ws-proxy` (lib) generated 1 warning
 error: could not compile `tg-ws-proxy` (lib) due to 2 previous errors; 1 warning emitted
+=== 2027-01-01 00:56:11 build-ios-dependencies.sh ===
+info: component rust-std for target aarch64-apple-ios is up to date
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `release` profile [optimized] target(s) in 7.08s
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.17s
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.49s
+     Running `target/debug/uniffi-bindgen generate --library /home/plus_minus/rustgram-ios-merged/target/debug/librustgram_core.so --language swift --out-dir /home/plus_minus/rustgram-ios-merged/ios/Rustgram/Generated`
+Rust core and bindings готовы.
+=== 2027-01-01 00:58:43 build-ios-dependencies.sh ===
+info: component rust-std for target aarch64-apple-ios is up to date
+    Finished `release` profile [optimized] target(s) in 0.10s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.09s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.09s
+     Running `target/debug/uniffi-bindgen generate --library /home/plus_minus/rustgram-ios-merged/target/debug/librustgram_core.so --language swift --out-dir /home/plus_minus/rustgram-ios-merged/ios/Rustgram/Generated`
+Rust core and bindings готовы.
+=== 2027-01-01 01:54:21 build-ios-dependencies.sh ===
+info: component rust-std for target aarch64-apple-ios is up to date
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `release` profile [optimized] target(s) in 8.86s
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.44s
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.48s
+     Running `target/debug/uniffi-bindgen generate --library /home/plus_minus/rustgram-ios-merged/target/debug/librustgram_core.so --language swift --out-dir /home/plus_minus/rustgram-ios-merged/ios/Rustgram/Generated`
+Rust core and bindings готовы.
+=== 2027-01-01 02:12:13 build-ios-dependencies.sh ===
+info: component rust-std for target aarch64-apple-ios is up to date
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `release` profile [optimized] target(s) in 7.83s
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 9.23s
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.59s
+     Running `target/debug/uniffi-bindgen generate --library /home/plus_minus/rustgram-ios-merged/target/debug/librustgram_core.so --language swift --out-dir /home/plus_minus/rustgram-ios-merged/ios/Rustgram/Generated`
+Rust core and bindings готовы.
+=== 2027-01-01 02:15:01 build-ios-dependencies.sh ===
+info: component rust-std for target aarch64-apple-ios is up to date
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `release` profile [optimized] target(s) in 8.25s
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.13s
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.48s
+     Running `target/debug/uniffi-bindgen generate --library /home/plus_minus/rustgram-ios-merged/target/debug/librustgram_core.so --language swift --out-dir /home/plus_minus/rustgram-ios-merged/ios/Rustgram/Generated`
+Rust core and bindings готовы.
+=== 2027-01-01 02:24:44 build-ios-dependencies.sh ===
+info: component rust-std for target aarch64-apple-ios is up to date
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `release` profile [optimized] target(s) in 8.92s
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 11.45s
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.50s
+     Running `target/debug/uniffi-bindgen generate --library /home/plus_minus/rustgram-ios-merged/target/debug/librustgram_core.so --language swift --out-dir /home/plus_minus/rustgram-ios-merged/ios/Rustgram/Generated`
+Rust core and bindings готовы.
+=== 2027-01-01 02:26:37 build-ios-dependencies.sh ===
+info: component rust-std for target aarch64-apple-ios is up to date
+    Finished `release` profile [optimized] target(s) in 0.08s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.10s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.09s
+     Running `target/debug/uniffi-bindgen generate --library /home/plus_minus/rustgram-ios-merged/target/debug/librustgram_core.so --language swift --out-dir /home/plus_minus/rustgram-ios-merged/ios/Rustgram/Generated`
+Rust core and bindings готовы.
+=== 2027-01-01 03:12:57 build-ios-dependencies.sh ===
+info: component rust-std for target aarch64-apple-ios is up to date
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `release` profile [optimized] target(s) in 51.82s
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.34s
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.48s
+     Running `target/debug/uniffi-bindgen generate --library /home/plus_minus/rustgram-ios-merged/target/debug/librustgram_core.so --language swift --out-dir /home/plus_minus/rustgram-ios-merged/ios/Rustgram/Generated`
+Rust core and bindings готовы.
+=== 2027-01-01 03:47:44 build-ios-dependencies.sh ===
+info: component rust-std for target aarch64-apple-ios is up to date
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `release` profile [optimized] target(s) in 27.60s
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 55.24s
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.57s
+     Running `target/debug/uniffi-bindgen generate --library /home/plus_minus/rustgram-ios-merged/target/debug/librustgram_core.so --language swift --out-dir /home/plus_minus/rustgram-ios-merged/ios/Rustgram/Generated`
+Rust core and bindings готовы.
+=== 2027-01-01 04:50:53 build-ios-dependencies.sh ===
+info: component rust-std for target aarch64-apple-ios is up to date
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `release` profile [optimized] target(s) in 7.69s
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.09s
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.47s
+     Running `target/debug/uniffi-bindgen generate --library /home/plus_minus/rustgram-ios-merged/target/debug/librustgram_core.so --language swift --out-dir /home/plus_minus/rustgram-ios-merged/ios/Rustgram/Generated`
+Rust core and bindings готовы.
+=== 2027-01-01 05:03:44 build-ios-dependencies.sh ===
+info: component rust-std for target aarch64-apple-ios is up to date
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `release` profile [optimized] target(s) in 8.01s
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.74s
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.48s
+     Running `target/debug/uniffi-bindgen generate --library /home/plus_minus/rustgram-ios-merged/target/debug/librustgram_core.so --language swift --out-dir /home/plus_minus/rustgram-ios-merged/ios/Rustgram/Generated`
+Rust core and bindings готовы.
+=== 2027-01-01 05:22:46 build-ios-dependencies.sh ===
+info: component rust-std for target aarch64-apple-ios is up to date
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `release` profile [optimized] target(s) in 7.70s
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.52s
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.49s
+     Running `target/debug/uniffi-bindgen generate --library /home/plus_minus/rustgram-ios-merged/target/debug/librustgram_core.so --language swift --out-dir /home/plus_minus/rustgram-ios-merged/ios/Rustgram/Generated`
+Rust core and bindings готовы.
+=== 2027-01-01 05:43:09 build-ios-dependencies.sh ===
+info: component rust-std for target aarch64-apple-ios is up to date
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `release` profile [optimized] target(s) in 7.83s
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.13s
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.48s
+     Running `target/debug/uniffi-bindgen generate --library /home/plus_minus/rustgram-ios-merged/target/debug/librustgram_core.so --language swift --out-dir /home/plus_minus/rustgram-ios-merged/ios/Rustgram/Generated`
+Rust core and bindings готовы.
+=== 2027-01-01 05:45:29 build-ios-dependencies.sh ===
+info: component rust-std for target aarch64-apple-ios is up to date
+    Finished `release` profile [optimized] target(s) in 0.11s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.09s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.10s
+     Running `target/debug/uniffi-bindgen generate --library /home/plus_minus/rustgram-ios-merged/target/debug/librustgram_core.so --language swift --out-dir /home/plus_minus/rustgram-ios-merged/ios/Rustgram/Generated`
+Rust core and bindings готовы.
+=== 2027-01-01 05:52:38 build-ios-dependencies.sh ===
+info: component rust-std for target aarch64-apple-ios is up to date
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `release` profile [optimized] target(s) in 7.92s
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.60s
+   Compiling rustgram-core v1.3.0-b1 (/home/plus_minus/rustgram-ios-merged/crates/rustgram-core)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.47s
+     Running `target/debug/uniffi-bindgen generate --library /home/plus_minus/rustgram-ios-merged/target/debug/librustgram_core.so --language swift --out-dir /home/plus_minus/rustgram-ios-merged/ios/Rustgram/Generated`
+Rust core and bindings готовы.

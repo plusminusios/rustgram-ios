@@ -144,6 +144,9 @@ pub struct ChatInfo {
     /// Позиция в основном списке или архиве; чем больше, тем выше чат.
     pub order: i64,
     pub is_channel: bool,
+    pub is_basic_group: bool,
+    pub group_id: i64,
+    pub can_invite_users: bool,
     /// Чат — форум: его сообщения разбиты на топики.
     pub is_forum: bool,
     /// Локальный путь к аватару, если файл уже скачан.

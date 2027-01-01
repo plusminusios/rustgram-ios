@@ -165,6 +165,9 @@ fn chat_json(chat: &ChatInfo) -> Value {
         }),
         "order": chat.order,
         "is_channel": chat.is_channel,
+        "is_basic_group": chat.is_basic_group,
+        "group_id": chat.group_id,
+        "can_invite_users": chat.can_invite_users,
         "is_forum": chat.is_forum,
         "can_leave": chat.can_leave,
         "photo_path": chat.photo_path,
@@ -399,6 +402,43 @@ pub unsafe extern "C" fn rg_client_delete_chat_history(
 pub unsafe extern "C" fn rg_client_leave_chat(client: *mut RgClient, chat_id: i64) {
     if let Some(client) = unsafe { client.as_ref() } {
         client.inner.leave_chat(chat_id);
+    }
+}
+
+/// # Safety
+/// `client` должен быть валидным указателем, а `user_ids` — массивом
+/// из `user_count` идентификаторов.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rg_client_add_chat_members(
+    client: *mut RgClient,
+    chat_id: i64,
+    user_ids: *const i64,
+    user_count: usize,
+) {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return;
+    };
+    if user_count > 0 && user_ids.is_null() {
+        return;
+    }
+    let user_ids = if user_count == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: caller promises an array with at least user_count entries.
+        unsafe { std::slice::from_raw_parts(user_ids, user_count) }.to_vec()
+    };
+    client.inner.add_chat_members(chat_id, user_ids);
+}
+
+/// # Safety
+/// `client` должен быть валидным указателем.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rg_client_load_chat_invite_permissions(
+    client: *mut RgClient,
+    chat_id: i64,
+) {
+    if let Some(client) = unsafe { client.as_ref() } {
+        client.inner.load_chat_invite_permissions(chat_id);
     }
 }
 

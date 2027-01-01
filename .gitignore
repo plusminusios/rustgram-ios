@@ -11,6 +11,7 @@ keychain/
 *.p12
 *.mobileprovision
 password.properties
+ios/Rustgram/Telegram-Config.plist
 target/
 build/
 *.rs.bak

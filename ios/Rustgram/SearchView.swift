@@ -8,10 +8,8 @@ struct SearchView: View {
     private var localResults: [ChatInfo] {
         let value = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return [] }
-        return model.chats.filter { chat in
-            chat.order != 0 && (chat.title.localizedCaseInsensitiveContains(value)
-                || (chat.lastMessage?.localizedCaseInsensitiveContains(value) ?? false))
-        }
+        let matchingIds = Set(model.searchChats(query: value).map(\.id))
+        return model.chats.filter { $0.order != 0 && matchingIds.contains($0.id) }
     }
 
     private var publicResults: [ChatInfo] {

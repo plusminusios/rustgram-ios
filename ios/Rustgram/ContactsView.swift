@@ -12,13 +12,7 @@ struct ContactsView: View {
     @State private var query = ""
 
     private var filteredContacts: [UserInfo] {
-        let filter = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !filter.isEmpty else { return model.contacts }
-        return model.contacts.filter { user in
-            "\(user.firstName) \(user.lastName)".localizedCaseInsensitiveContains(filter)
-                || "@\(user.username)".localizedCaseInsensitiveContains(filter)
-                || user.phoneNumber.contains(filter)
-        }
+        model.searchContacts(query: query)
     }
 
     var body: some View {

@@ -203,13 +203,21 @@ final class AppModel: ObservableObject {
             publicSearchResults = []
             isSearchingPublicChats = false
             createdChat = nil
+            createdGroupChat = nil
             me = nil
             activeChat = nil
             activeTopic = nil
             topics = []
             messages = []
+            searchResults = []
+            pinnedMessage = nil
+            gifts = []
+            receivedGifts = []
+            replyToMessage = nil
+            editingMessage = nil
             hasMoreHistory = false
             hasMoreTopics = false
+            isLoadingHistory = false
         }
     }
 
@@ -266,40 +274,9 @@ final class AppModel: ObservableObject {
         let value = authInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return }
 
-        var normalizedPhone: String?
-        if authState == .waitPhoneNumber {
-            guard let phone = normalizePhone(phone: value) else {
-                alert = "Некорректный номер. Введите номер в международном формате, "
-                    + "например +7 999 123-45-67."
-                return
-            }
-            normalizedPhone = phone
-        }
-
+        guard client.submitAuthorizationInput(input: value) else { return }
         authInput = ""
         isSubmitting = true
-
-        switch authState {
-        case .waitPhoneNumber:
-            client.submitPhone(phone: normalizedPhone ?? value)
-        case .waitEmailAddress:
-            client.submitEmail(email: value)
-        case .waitEmailCode:
-            client.submitEmailCode(code: value)
-        case .waitCode:
-            client.submitCode(code: value)
-        case .waitPassword:
-            client.submitPassword(password: value)
-        case .waitRegistration:
-            let parts = value.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
-            client.registerUser(
-                firstName: String(parts.first ?? ""),
-                lastName: parts.count > 1 ? String(parts[1]) : ""
-            )
-        default:
-            isSubmitting = false
-            return
-        }
 
         scheduleSubmitTimeout()
     }
@@ -358,6 +335,13 @@ final class AppModel: ObservableObject {
 
     /// Открыть обычный чат. Для форум-группы сначала используйте `openTopics`.
     func selectChat(_ chat: ChatInfo, topic: TopicInfo? = nil) {
+        if let activeChat {
+            client.searchChatMessages(
+                chatId: activeChat.id,
+                topicId: activeTopicId,
+                query: ""
+            )
+        }
         activeChat = chat
         activeTopic = topic
         messageLimit = 100
@@ -394,6 +378,13 @@ final class AppModel: ObservableObject {
     }
 
     func closeChat() {
+        if let activeChat {
+            client.searchChatMessages(
+                chatId: activeChat.id,
+                topicId: activeTopicId,
+                query: ""
+            )
+        }
         activeChat = nil
         activeTopic = nil
         messages = []
@@ -412,19 +403,30 @@ final class AppModel: ObservableObject {
         let text = messageInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         let topicId = activeTopicId
+        let replyId = replyToMessage?.id ?? 0
         if let editing = editingMessage, editing.id > 0 {
-            client.editMessageText(chatId: chat.id, messageId: editing.id, text: text)
-            messageInput = ""
-            editingMessage = nil
+            guard client.sendOrEditMessage(
+                chatId: chat.id,
+                topicId: topicId,
+                text: text,
+                replyToMessageId: 0,
+                editMessageId: editing.id
+            ) else { return }
         } else {
             // Плагины exteraGram могут изменить текст или отменить отправку.
             let decision = processOutgoing(text, chatId: chat.id, topicId: topicId)
             guard !decision.cancelled else { return }
-            let replyId = replyToMessage?.id ?? 0
-            messageInput = ""
-            replyToMessage = nil
-            client.sendMessage(chatId: chat.id, topicId: topicId, text: decision.text, replyToMessageId: replyId)
+            guard client.sendOrEditMessage(
+                chatId: chat.id,
+                topicId: topicId,
+                text: decision.text,
+                replyToMessageId: replyId,
+                editMessageId: 0
+            ) else { return }
         }
+        messageInput = ""
+        replyToMessage = nil
+        editingMessage = nil
         messages = client.messages(
             chatId: chat.id,
             topicId: topicId,
@@ -502,6 +504,7 @@ final class AppModel: ObservableObject {
         guard let chat = activeChat else { return }
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else {
+            client.searchChatMessages(chatId: chat.id, topicId: activeTopicId, query: "")
             searchResults = []
             return
         }
@@ -509,6 +512,13 @@ final class AppModel: ObservableObject {
     }
 
     func clearSearch() {
+        if let activeChat {
+            client.searchChatMessages(
+                chatId: activeChat.id,
+                topicId: activeTopicId,
+                query: ""
+            )
+        }
         searchQuery = ""
         searchResults = []
     }
@@ -537,6 +547,8 @@ final class AppModel: ObservableObject {
 
     func sendVideoFile(at url: URL, fileExtension: String = "mov") {
         guard let chat = activeChat else { return }
+        let caption = messageInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let topicId = activeTopicId
         let ext = fileExtension.isEmpty ? "mov" : fileExtension
         guard let destination = outgoingFileURL(name: "media-\(UUID().uuidString).\(ext)") else {
             alert = "Не удалось подготовить видео к отправке."
@@ -559,15 +571,18 @@ final class AppModel: ObservableObject {
             }
         }
 
-        let caption = takeMessageInput()
-        let topicId = activeTopicId
+        guard let finalCaption = processMediaCaption(caption, chatId: chat.id, topicId: topicId) else {
+            try? FileManager.default.removeItem(at: destination)
+            return
+        }
         let replyId = replyToMessage?.id ?? 0
+        messageInput = ""
         replyToMessage = nil
         client.sendVideo(
             chatId: chat.id,
             topicId: topicId,
             path: destination.path,
-            caption: caption,
+            caption: finalCaption,
             replyToMessageId: replyId
         )
         messages = client.messages(
@@ -579,6 +594,8 @@ final class AppModel: ObservableObject {
 
     func sendDocument(at url: URL) {
         guard let chat = activeChat else { return }
+        let caption = messageInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let topicId = activeTopicId
 
         let accessed = url.startAccessingSecurityScopedResource()
         defer {
@@ -600,15 +617,18 @@ final class AppModel: ObservableObject {
             return
         }
 
-        let caption = takeMessageInput()
-        let topicId = activeTopicId
+        guard let finalCaption = processMediaCaption(caption, chatId: chat.id, topicId: topicId) else {
+            try? FileManager.default.removeItem(at: destination)
+            return
+        }
         let replyId = replyToMessage?.id ?? 0
+        messageInput = ""
         replyToMessage = nil
         client.sendDocument(
             chatId: chat.id,
             topicId: topicId,
             path: destination.path,
-            caption: caption,
+            caption: finalCaption,
             replyToMessageId: replyId
         )
         messages = client.messages(
@@ -620,6 +640,8 @@ final class AppModel: ObservableObject {
 
     private func sendMedia(data: Data, kind: MessageKind, fileExtension: String) {
         guard let chat = activeChat else { return }
+        let caption = messageInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let topicId = activeTopicId
         guard let destination = outgoingFileURL(
             name: "media-\(UUID().uuidString).\(fileExtension)"
         ) else {
@@ -634,18 +656,13 @@ final class AppModel: ObservableObject {
             return
         }
 
-        let caption = takeMessageInput()
-        let topicId = activeTopicId
-        let replyId = replyToMessage?.id ?? 0
-        replyToMessage = nil
-        // Подписи к медиа тоже проходят через хук on_send_message_hook,
-        // как в exteraGram (params.message — текст или подпись).
-        var finalCaption = caption
-        if !caption.isEmpty {
-            let decision = processOutgoing(caption, chatId: chat.id, topicId: topicId)
-            if decision.cancelled { return }
-            finalCaption = decision.text
+        guard let finalCaption = processMediaCaption(caption, chatId: chat.id, topicId: topicId) else {
+            try? FileManager.default.removeItem(at: destination)
+            return
         }
+        let replyId = replyToMessage?.id ?? 0
+        messageInput = ""
+        replyToMessage = nil
         switch kind {
         case .photo:
             client.sendPhoto(
@@ -677,6 +694,16 @@ final class AppModel: ObservableObject {
             topicId: topicId,
             limit: UInt32(messageLimit)
         )
+    }
+
+    private func processMediaCaption(
+        _ caption: String,
+        chatId: Int64,
+        topicId: Int32
+    ) -> String? {
+        guard !caption.isEmpty else { return "" }
+        let decision = processOutgoing(caption, chatId: chatId, topicId: topicId)
+        return decision.cancelled ? nil : decision.text
     }
 
     private static func detectImageExtension(from data: Data) -> String? {
@@ -735,13 +762,6 @@ final class AppModel: ObservableObject {
             jpeg = flattened.jpegData(compressionQuality: quality) ?? jpeg
         }
         return jpeg
-    }
-
-    /// Текст, введённый в поле сообщения, уходит подписью к медиа.
-    private func takeMessageInput() -> String {
-        let caption = messageInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        messageInput = ""
-        return caption
     }
 
     /// TDLib читает файл асинхронно, поэтому временный файл нельзя удалять
@@ -803,12 +823,16 @@ final class AppModel: ObservableObject {
         client.leaveChat(chatId: chat.id)
     }
 
+    func addChatMembers(_ chat: ChatInfo, userIds: [Int64]) {
+        client.addChatMembers(chatId: chat.id, userIds: userIds)
+    }
+
+    func loadChatInvitePermissions(_ chat: ChatInfo) {
+        client.loadChatInvitePermissions(chatId: chat.id)
+    }
+
     func toggleChatRead(_ chat: ChatInfo) {
-        if chat.unreadCount > 0 || chat.isMarkedAsUnread {
-            client.readChatFromList(chatId: chat.id)
-        } else {
-            client.setChatMarkedAsUnread(chatId: chat.id, marked: true)
-        }
+        client.toggleChatRead(chatId: chat.id)
     }
 
     var mainChats: [ChatInfo] {
@@ -832,6 +856,14 @@ final class AppModel: ObservableObject {
     func loadContacts() {
         client.loadContacts()
         contacts = client.contacts()
+    }
+
+    func searchContacts(query: String, excludingUserId: Int64 = 0) -> [UserInfo] {
+        client.searchContacts(query: query, excludedUserId: excludingUserId)
+    }
+
+    func searchChats(query: String) -> [ChatInfo] {
+        client.searchChats(query: query)
     }
 
     func openPrivateChat(userId: Int64) {
@@ -937,6 +969,18 @@ final class AppModel: ObservableObject {
         isSubmitting = false
         authInput = ""
         client.logout()
+        searchQuery = ""
+        searchResults = []
+        publicSearchResults = []
+        isSearchingPublicChats = false
+        contacts = []
+        createdChat = nil
+        createdGroupChat = nil
+        pinnedMessage = nil
+        gifts = []
+        receivedGifts = []
+        replyToMessage = nil
+        editingMessage = nil
         activeChat = nil
         activeTopic = nil
         topics = []

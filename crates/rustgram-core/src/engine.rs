@@ -42,8 +42,15 @@ struct TopicsState {
 }
 
 #[derive(Default)]
+struct MemberAddState {
+    pending: usize,
+    failures: Vec<String>,
+}
+
+#[derive(Default)]
 struct State {
     auth: AuthState,
+    account_logged_out: bool,
     /// Последнее состояние, на которое уже отправлена реакция. Нужно, потому
     /// что TDLib присылает waitTdlibParameters и в ответ на getAuthorizationState,
     /// и отдельным updateAuthorizationState — второй запрос был бы «Unexpected».
@@ -51,6 +58,7 @@ struct State {
     hint: String,
     chats: HashMap<i64, ChatInfo>,
     chat_notification_settings: HashMap<i64, Map<String, Value>>,
+    chat_invite_permissions: HashMap<i64, bool>,
     messages: HashMap<ConversationId, Vec<MessageInfo>>,
     history: HashMap<ConversationId, HistoryState>,
     topics: HashMap<i64, Vec<TopicInfo>>,
@@ -59,6 +67,7 @@ struct State {
     me: Option<UserInfo>,
     /// Результаты последнего поиска сообщений в открытом чате.
     search_results: Vec<MessageInfo>,
+    search_messages_generation: u64,
     pinned_messages: HashMap<i64, MessageInfo>,
     contact_ids: Vec<i64>,
     public_search_generation: u64,
@@ -66,6 +75,10 @@ struct State {
     public_search_chats: HashMap<i64, ChatInfo>,
     public_search_pending: HashSet<i64>,
     public_search_loading: bool,
+    group_status_loaded: HashSet<i64>,
+    group_status_requests: HashMap<i64, u64>,
+    group_invite_overrides: HashMap<i64, bool>,
+    member_adds: HashMap<u64, MemberAddState>,
     gifts: Vec<GiftInfo>,
     received_gifts: Vec<ReceivedGiftInfo>,
 }
@@ -99,6 +112,7 @@ enum Pending {
     },
     SearchMessages {
         chat_id: i64,
+        generation: u64,
     },
     GetPinnedMessage {
         chat_id: i64,
@@ -106,7 +120,19 @@ enum Pending {
     GetContacts,
     CreatePrivateChat,
     CreateBasicGroupChat,
-    GetCreatedChat,
+    GetCreatedChat {
+        invite_failures: Vec<String>,
+    },
+    GetGroupStatus {
+        chat_id: i64,
+        is_basic_group: bool,
+        generation: u64,
+    },
+    AddChatMembers {
+        chat_id: i64,
+        operation_id: u64,
+        requested_user_ids: Vec<i64>,
+    },
     SearchPublicChats {
         generation: u64,
     },
@@ -134,6 +160,8 @@ pub(crate) struct ClientInner {
     state: Mutex<State>,
     pending: Mutex<HashMap<u64, Pending>>,
     next_request_id: AtomicU64,
+    next_member_add_id: AtomicU64,
+    next_group_status_id: AtomicU64,
     next_local_id: AtomicI64,
     closed: AtomicBool,
     chats_loading: AtomicBool,
@@ -155,6 +183,8 @@ impl ClientInner {
             state: Mutex::new(State::default()),
             pending: Mutex::new(HashMap::new()),
             next_request_id: AtomicU64::new(1),
+            next_member_add_id: AtomicU64::new(1),
+            next_group_status_id: AtomicU64::new(1),
             // Локальные сообщения имеют отрицательный id.
             next_local_id: AtomicI64::new(-1),
             closed: AtomicBool::new(false),
@@ -280,7 +310,7 @@ impl ClientInner {
                     }
                 }
             }
-            Some(Pending::GetCreatedChat) => {
+            Some(Pending::GetCreatedChat { invite_failures }) => {
                 if kind == "chat" {
                     let Some(chat_id) = j::get_i64(&value, "id").filter(|id| *id != 0) else {
                         return;
@@ -291,18 +321,66 @@ impl ClientInner {
                     if let Some(chat) = self.state.lock().unwrap().chats.get(&chat_id).cloned() {
                         self.observer.on_group_chat_created(chat);
                     }
+                    if !invite_failures.is_empty() {
+                        self.observer.on_error(format!(
+                            "Группа создана, но не удалось добавить участников: {}",
+                            invite_failures.join(", ")
+                        ));
+                    }
                 }
             }
             Some(Pending::CreateBasicGroupChat) => {
                 if kind == "createdBasicGroupChat"
                     && let Some(chat_id) = j::get_i64(&value, "chat_id").filter(|id| *id != 0)
                 {
+                    let invite_failures = value
+                        .get("failed_to_add_members")
+                        .and_then(|result| result.get("failed_to_add_members"))
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|member| j::get_i64(member, "user_id"))
+                        .map(|user_id| self.member_label(user_id))
+                        .collect();
                     self.send_request(
                         "getChat",
                         Map::from_iter([("chat_id".to_owned(), int53_value(chat_id))]),
-                        Pending::GetCreatedChat,
+                        Pending::GetCreatedChat { invite_failures },
                     );
                 }
+            }
+            Some(Pending::GetGroupStatus {
+                chat_id,
+                is_basic_group,
+                generation,
+            }) => {
+                if self.apply_group_status(
+                    chat_id,
+                    is_basic_group,
+                    value.get("status"),
+                    Some(generation),
+                ) {
+                    self.observer.on_chats_changed();
+                }
+            }
+            Some(Pending::AddChatMembers {
+                chat_id,
+                operation_id,
+                requested_user_ids: _,
+            }) => {
+                let failed = value
+                    .get("failed_to_add_members")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let failures = failed
+                    .iter()
+                    .map(|member| match j::get_i64(member, "user_id") {
+                        Some(user_id) => self.member_label(user_id),
+                        None => "неизвестный пользователь".to_owned(),
+                    })
+                    .collect::<Vec<_>>();
+                self.complete_member_add_request(chat_id, operation_id, failures);
             }
             Some(Pending::SearchPublicChats { generation }) => {
                 let missing = {
@@ -538,7 +616,10 @@ impl ClientInner {
                 // После изменения профиля подтягиваем актуальные данные.
                 self.refresh_me();
             }
-            Some(Pending::SearchMessages { chat_id }) => {
+            Some(Pending::SearchMessages {
+                chat_id,
+                generation,
+            }) => {
                 let messages: Vec<Value> = value
                     .get("messages")
                     .and_then(Value::as_array)
@@ -547,6 +628,9 @@ impl ClientInner {
                 let mut parsed = Vec::new();
                 {
                     let mut state = self.state.lock().unwrap();
+                    if state.search_messages_generation != generation {
+                        return;
+                    }
                     for message in &messages {
                         let item = {
                             let users = &state.users;
@@ -654,6 +738,9 @@ impl ClientInner {
     }
 
     fn handle_error(&self, value: &Value, pending: Option<Pending>) {
+        if pending.is_none() && self.state.lock().unwrap().account_logged_out {
+            return;
+        }
         let message = j::get_str(value, "message").unwrap_or("Неизвестная ошибка TDLib");
         let code = j::get_i64(value, "code").unwrap_or(0);
 
@@ -693,6 +780,37 @@ impl ClientInner {
                 self.archived_chats_loading.store(false, Ordering::Release);
             }
             Some(Pending::GetChat | Pending::GetUser { .. }) if code == 404 => return,
+            Some(Pending::GetGroupStatus {
+                chat_id,
+                generation,
+                ..
+            }) => {
+                let mut state = self.state.lock().unwrap();
+                if state.group_status_requests.get(&chat_id) != Some(&generation) {
+                    return;
+                }
+                state.group_status_requests.remove(&chat_id);
+                state.group_status_loaded.remove(&chat_id);
+                state.group_invite_overrides.remove(&chat_id);
+                let default_permission = state
+                    .chat_invite_permissions
+                    .get(&chat_id)
+                    .copied()
+                    .unwrap_or(false);
+                let changed = state.chats.get_mut(&chat_id).is_some_and(|chat| {
+                    if chat.can_invite_users == default_permission {
+                        false
+                    } else {
+                        chat.can_invite_users = default_permission;
+                        true
+                    }
+                });
+                drop(state);
+                if changed {
+                    self.observer.on_chats_changed();
+                }
+                return;
+            }
             Some(Pending::GetPublicSearchChat {
                 generation,
                 chat_id,
@@ -719,9 +837,24 @@ impl ClientInner {
                 self.observer.on_chats_changed();
                 return;
             }
-            Some(Pending::CreateBasicGroupChat | Pending::GetCreatedChat) => {
+            Some(Pending::CreateBasicGroupChat | Pending::GetCreatedChat { .. }) => {
                 self.observer
                     .on_error(format!("Не удалось создать группу: {message}"));
+                return;
+            }
+            Some(Pending::AddChatMembers {
+                chat_id,
+                operation_id,
+                requested_user_ids,
+            }) => {
+                self.complete_member_add_request(
+                    chat_id,
+                    operation_id,
+                    requested_user_ids
+                        .into_iter()
+                        .map(|user_id| format!("ID {user_id}: ошибка TDLib: {message}"))
+                        .collect(),
+                );
                 return;
             }
             Some(Pending::GetPinnedMessage { chat_id }) if code == 404 => {
@@ -732,9 +865,22 @@ impl ClientInner {
             }
             Some(Pending::GetMessage { .. }) if code == 404 => return,
             Some(Pending::GetMeFull { .. }) if code == 404 => return,
-            Some(Pending::SearchMessages { chat_id }) => {
-                if let Ok(mut state) = self.state.lock() {
-                    state.search_results.clear();
+            Some(Pending::SearchMessages {
+                chat_id,
+                generation,
+            }) => {
+                let is_current = if let Ok(mut state) = self.state.lock() {
+                    if state.search_messages_generation != generation {
+                        false
+                    } else {
+                        state.search_results.clear();
+                        true
+                    }
+                } else {
+                    false
+                };
+                if !is_current {
+                    return;
                 }
                 self.observer.on_messages_changed(chat_id);
                 if code == 404 {
@@ -786,12 +932,17 @@ impl ClientInner {
     }
 
     fn handle_update(&self, kind: &str, value: &Value) {
-        match kind {
-            "updateAuthorizationState" => {
-                if let Some(state) = value.get("authorization_state") {
-                    self.handle_auth_state(state);
-                }
+        if kind == "updateAuthorizationState" {
+            if let Some(state) = value.get("authorization_state") {
+                self.handle_auth_state(state);
             }
+            return;
+        }
+        if self.state.lock().unwrap().account_logged_out {
+            return;
+        }
+
+        match kind {
             "updateMessageEdited"
             | "updateMessageContent"
             | "updateMessageInteractionInfo"
@@ -874,8 +1025,107 @@ impl ClientInner {
                 }
             }
             "updateNewChat" => {
-                if let Some(chat) = value.get("chat").filter(|chat| j::type_of(chat) == "chat")
-                    && self.apply_chat(chat)
+                if let Some(chat) = value.get("chat").filter(|chat| j::type_of(chat) == "chat") {
+                    let changed = self.apply_chat(chat);
+                    if changed {
+                        self.observer.on_chats_changed();
+                    }
+                }
+            }
+            "updateChatPermissions" => {
+                if let Some(chat_id) = j::get_i64(value, "chat_id") {
+                    let default_permission = value
+                        .get("permissions")
+                        .is_some_and(|permissions| j::get_bool(permissions, "can_invite_users"));
+                    let changed = {
+                        let mut state = self.state.lock().unwrap();
+                        state
+                            .chat_invite_permissions
+                            .insert(chat_id, default_permission);
+                        let can_invite = state
+                            .group_invite_overrides
+                            .get(&chat_id)
+                            .copied()
+                            .unwrap_or(default_permission);
+                        state.chats.get_mut(&chat_id).is_some_and(|chat| {
+                            if chat.can_invite_users == can_invite {
+                                false
+                            } else {
+                                chat.can_invite_users = can_invite;
+                                true
+                            }
+                        })
+                    };
+                    if changed {
+                        self.observer.on_chats_changed();
+                    }
+                }
+            }
+            "updateChatMember" => {
+                let Some(chat_id) = j::get_i64(value, "chat_id") else {
+                    return;
+                };
+                let my_id = self.state.lock().unwrap().me.as_ref().map(|me| me.id);
+                let is_me = ["old_chat_member", "new_chat_member"]
+                    .into_iter()
+                    .filter_map(|key| value.get(key).and_then(|member| member.get("member_id")))
+                    .any(|member_id| {
+                        j::type_of(member_id) == "messageSenderUser"
+                            && my_id.is_some_and(|my_id| {
+                                j::get_i64(member_id, "user_id") == Some(my_id)
+                            })
+                    });
+                if is_me {
+                    let (chat, changed) = {
+                        let mut state = self.state.lock().unwrap();
+                        state.group_status_loaded.remove(&chat_id);
+                        state.group_status_requests.remove(&chat_id);
+                        state.group_invite_overrides.remove(&chat_id);
+                        let default_permission = state
+                            .chat_invite_permissions
+                            .get(&chat_id)
+                            .copied()
+                            .unwrap_or(false);
+                        let changed = state.chats.get_mut(&chat_id).is_some_and(|chat| {
+                            if chat.can_invite_users == default_permission {
+                                false
+                            } else {
+                                chat.can_invite_users = default_permission;
+                                true
+                            }
+                        });
+                        (state.chats.get(&chat_id).cloned(), changed)
+                    };
+                    if changed {
+                        self.observer.on_chats_changed();
+                    }
+                    if let Some(chat) = chat {
+                        self.request_group_status(&chat);
+                    }
+                }
+            }
+            "updateBasicGroup" | "updateSupergroup" => {
+                let (group_key, is_basic_group) = if kind == "updateBasicGroup" {
+                    ("basic_group", true)
+                } else {
+                    ("supergroup", false)
+                };
+                let Some(group) = value.get(group_key) else {
+                    return;
+                };
+                let Some(group_id) = j::get_i64(group, "id") else {
+                    return;
+                };
+                let chat_id = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .chats
+                    .values()
+                    .find(|chat| chat.group_id == group_id && chat.is_basic_group == is_basic_group)
+                    .map(|chat| chat.id);
+                if let Some(chat_id) = chat_id
+                    && self.apply_group_status(chat_id, is_basic_group, group.get("status"), None)
                 {
                     self.observer.on_chats_changed();
                 }
@@ -1342,21 +1592,42 @@ impl ClientInner {
         let auth = j::auth_state(name);
         let hint = j::auth_hint(state);
 
-        let should_react = {
+        let (should_react, logged_out) = {
             let mut cache = self.state.lock().unwrap();
             // Одно и то же состояние может прийти дважды (ответ на
             // getAuthorizationState + update). Реагируем только один раз.
             let fresh = cache.last_handled_auth != Some(auth);
+            let logged_out = auth == AuthState::LoggingOut && !cache.account_logged_out;
+            if logged_out {
+                *cache = State {
+                    auth,
+                    account_logged_out: true,
+                    last_handled_auth: Some(auth),
+                    hint: hint.clone(),
+                    ..State::default()
+                };
+            }
             cache.last_handled_auth = Some(auth);
             cache.auth = auth;
             cache.hint = hint.clone();
+            if auth == AuthState::Ready {
+                cache.account_logged_out = false;
+            }
             if auth == AuthState::Ready
                 && let Some(user) = state.get("user")
             {
                 cache.me = Some(j::parse_user(user));
             }
-            fresh
+            (fresh, logged_out)
         };
+
+        if logged_out {
+            if let Ok(mut pending) = self.pending.lock() {
+                pending.clear();
+            }
+            self.chats_loading.store(false, Ordering::Release);
+            self.archived_chats_loading.store(false, Ordering::Release);
+        }
 
         if !should_react {
             return;
@@ -1456,6 +1727,17 @@ impl ClientInner {
         let changed = {
             let mut state = self.state.lock().unwrap();
             let mut fresh = fresh;
+            if let Some(permission) = chat
+                .get("permissions")
+                .map(|permissions| j::get_bool(permissions, "can_invite_users"))
+            {
+                state.chat_invite_permissions.insert(fresh.id, permission);
+            }
+            if let Some(can_invite) = state.group_invite_overrides.get(&fresh.id) {
+                fresh.can_invite_users = *can_invite;
+            } else if let Some(permission) = state.chat_invite_permissions.get(&fresh.id) {
+                fresh.can_invite_users = *permission;
+            }
             if let Some(settings) = chat.get("notification_settings").and_then(Value::as_object)
                 && fresh.notification_mode.is_some()
             {
@@ -1521,6 +1803,153 @@ impl ClientInner {
             self.request_user(user_id);
         }
         changed
+    }
+
+    pub(crate) fn load_chat_invite_permissions(&self, chat_id: i64) {
+        let chat = self.state.lock().unwrap().chats.get(&chat_id).cloned();
+        if let Some(chat) = chat {
+            self.request_group_status(&chat);
+        }
+    }
+
+    fn request_group_status(&self, chat: &ChatInfo) {
+        if !chat.can_leave || chat.group_id <= 0 {
+            return;
+        }
+        let request = {
+            let mut state = self.state.lock().unwrap();
+            if state.group_status_loaded.contains(&chat.id)
+                || state.group_status_requests.contains_key(&chat.id)
+            {
+                return;
+            }
+            let generation = self.next_group_status_id.fetch_add(1, Ordering::Relaxed);
+            state.group_status_requests.insert(chat.id, generation);
+            (
+                if chat.is_basic_group {
+                    "getBasicGroup"
+                } else {
+                    "getSupergroup"
+                },
+                chat.group_id,
+                chat.is_basic_group,
+                generation,
+            )
+        };
+        self.send_request(
+            request.0,
+            Map::from_iter([(
+                if chat.is_basic_group {
+                    "basic_group_id".to_owned()
+                } else {
+                    "supergroup_id".to_owned()
+                },
+                int53_value(request.1),
+            )]),
+            Pending::GetGroupStatus {
+                chat_id: chat.id,
+                is_basic_group: request.2,
+                generation: request.3,
+            },
+        );
+    }
+
+    fn apply_group_status(
+        &self,
+        chat_id: i64,
+        is_basic_group: bool,
+        status: Option<&Value>,
+        generation: Option<u64>,
+    ) -> bool {
+        let can_invite = status.and_then(|status| match j::type_of(status) {
+            "chatMemberStatusCreator" => Some(j::get_bool(status, "is_member")),
+            "chatMemberStatusAdministrator" if is_basic_group => Some(true),
+            "chatMemberStatusAdministrator" => Some(
+                status
+                    .get("rights")
+                    .is_some_and(|rights| j::get_bool(rights, "can_invite_users")),
+            ),
+            "chatMemberStatusMember" => None,
+            "chatMemberStatusRestricted" => Some(
+                j::get_bool(status, "is_member")
+                    && status
+                        .get("permissions")
+                        .is_some_and(|permissions| j::get_bool(permissions, "can_invite_users")),
+            ),
+            _ => Some(false),
+        });
+        let mut state = self.state.lock().unwrap();
+        if generation.is_some_and(|generation| {
+            state.group_status_requests.get(&chat_id) != Some(&generation)
+        }) {
+            return false;
+        }
+        state.group_status_requests.remove(&chat_id);
+        state.group_status_loaded.insert(chat_id);
+        let can_invite = match can_invite {
+            Some(can_invite) => {
+                state.group_invite_overrides.insert(chat_id, can_invite);
+                can_invite
+            }
+            None => {
+                state.group_invite_overrides.remove(&chat_id);
+                state
+                    .chat_invite_permissions
+                    .get(&chat_id)
+                    .copied()
+                    .unwrap_or(false)
+            }
+        };
+        state.chats.get_mut(&chat_id).is_some_and(|chat| {
+            if chat.can_invite_users == can_invite {
+                false
+            } else {
+                chat.can_invite_users = can_invite;
+                true
+            }
+        })
+    }
+
+    fn complete_member_add_request(&self, chat_id: i64, operation_id: u64, failures: Vec<String>) {
+        let result = {
+            let mut state = self.state.lock().unwrap();
+            let Some(add) = state.member_adds.get_mut(&operation_id) else {
+                return;
+            };
+            add.pending = add.pending.saturating_sub(1);
+            add.failures.extend(failures);
+            if add.pending == 0 {
+                state
+                    .member_adds
+                    .remove(&operation_id)
+                    .map(|add| add.failures)
+            } else {
+                None
+            }
+        };
+        let Some(failures) = result else { return };
+        self.observer.on_chats_changed();
+        if !failures.is_empty() {
+            self.observer.on_error(format!(
+                "Не удалось добавить в чат {chat_id}: {}",
+                failures.join(", ")
+            ));
+        }
+    }
+
+    fn member_label(&self, user_id: i64) -> String {
+        let name = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|state| state.users.get(&user_id).cloned())
+            .map(|user| format!("{} {}", user.first_name, user.last_name))
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty());
+        name.map_or_else(
+            || format!("ID {user_id}"),
+            |name| format!("{name} (ID {user_id})"),
+        )
     }
 
     fn request_user(&self, user_id: i64) {
@@ -1622,7 +2051,7 @@ impl ClientInner {
         None
     }
 
-    fn is_ready(&self) -> bool {
+    pub(crate) fn is_ready(&self) -> bool {
         self.state
             .lock()
             .map(|state| state.auth == AuthState::Ready)
@@ -1648,6 +2077,34 @@ impl ClientInner {
             .state
             .lock()
             .map(|state| state.chats.values().cloned().collect())
+            .unwrap_or_default();
+        chats.sort_by_key(|chat| Reverse((chat.order, chat.id)));
+        chats
+    }
+
+    pub(crate) fn search_chats(&self, query: String) -> Vec<ChatInfo> {
+        let query = query.trim().to_lowercase();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let mut chats: Vec<_> = self
+            .state
+            .lock()
+            .map(|state| {
+                state
+                    .chats
+                    .values()
+                    .filter(|chat| {
+                        chat.order != 0
+                            && (chat.title.to_lowercase().contains(&query)
+                                || chat
+                                    .last_message
+                                    .as_ref()
+                                    .is_some_and(|text| text.to_lowercase().contains(&query)))
+                    })
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
         chats.sort_by_key(|chat| Reverse((chat.order, chat.id)));
         chats
@@ -1709,11 +2166,19 @@ impl ClientInner {
         let query = query.trim().to_owned();
         if query.is_empty() {
             if let Ok(mut state) = self.state.lock() {
+                state.search_messages_generation += 1;
                 state.search_results.clear();
             }
             self.observer.on_messages_changed(chat_id);
             return;
         }
+        let generation = {
+            let mut state = self.state.lock().unwrap();
+            state.search_messages_generation += 1;
+            state.search_results.clear();
+            state.search_messages_generation
+        };
+        self.observer.on_messages_changed(chat_id);
         self.send_request(
             "searchChatMessages",
             Map::from_iter([
@@ -1726,7 +2191,10 @@ impl ClientInner {
                 ("limit".to_owned(), json!(50)),
                 ("filter".to_owned(), Value::Null),
             ]),
-            Pending::SearchMessages { chat_id },
+            Pending::SearchMessages {
+                chat_id,
+                generation,
+            },
         );
     }
 
@@ -1759,6 +2227,28 @@ impl ClientInner {
             .collect()
     }
 
+    pub(crate) fn search_contacts(&self, query: String, excluded_user_id: i64) -> Vec<UserInfo> {
+        let query = query.trim().to_lowercase();
+        let username_query = query.trim_start_matches('@');
+        let state = self.state.lock().unwrap();
+        state
+            .contact_ids
+            .iter()
+            .filter(|id| **id != excluded_user_id)
+            .filter_map(|id| state.users.get(id))
+            .filter(|user| {
+                query.is_empty()
+                    || format!("{} {}", user.first_name, user.last_name)
+                        .to_lowercase()
+                        .contains(&query)
+                    || (!username_query.is_empty()
+                        && user.username.to_lowercase().contains(username_query))
+                    || user.phone_number.to_lowercase().contains(&query)
+            })
+            .cloned()
+            .collect()
+    }
+
     pub(crate) fn load_contacts(&self) {
         if !self.is_ready() {
             return;
@@ -1784,18 +2274,22 @@ impl ClientInner {
         if !self.is_ready() {
             return;
         }
-        let title = title.trim();
-        if title.is_empty() || title.chars().count() > 128 {
+        let Some(title) = j::normalize_group_title(&title) else {
             return;
-        }
+        };
+        let me_id = self.state.lock().unwrap().me.as_ref().map(|me| me.id);
         let mut user_ids: Vec<i64> = user_ids
             .into_iter()
-            .filter(|id| *id > 0)
+            .filter(|id| *id > 0 && Some(*id) != me_id)
             .collect::<std::collections::HashSet<_>>()
             .into_iter()
             .collect();
         user_ids.sort_unstable();
-        user_ids.truncate(199);
+        if user_ids.len() > 200 {
+            self.observer
+                .on_error("В обычную группу можно добавить не более 200 участников.".to_owned());
+            return;
+        }
         self.send_request(
             "createNewBasicGroupChat",
             Map::from_iter([
@@ -1969,6 +2463,13 @@ impl ClientInner {
         if !self.is_ready() {
             return;
         }
+        let first_name = first_name.trim();
+        let last_name = last_name.trim();
+        if first_name.is_empty() {
+            self.observer
+                .on_error("Имя не может быть пустым.".to_owned());
+            return;
+        }
         self.send_request(
             "setName",
             Map::from_iter([
@@ -1994,6 +2495,7 @@ impl ClientInner {
         if !self.is_ready() {
             return;
         }
+        let username = j::normalize_username(&username);
         self.send_request(
             "setUsername",
             Map::from_iter([("username".to_owned(), json!(username))]),
@@ -2322,6 +2824,16 @@ impl ClientInner {
         );
     }
 
+    pub(crate) fn toggle_chat_read(&self, chat_id: i64) {
+        let chat = self.state.lock().unwrap().chats.get(&chat_id).cloned();
+        let Some(chat) = chat else { return };
+        if chat.unread_count > 0 || chat.is_marked_as_unread {
+            self.read_chat_from_list(chat_id);
+        } else {
+            self.set_chat_marked_as_unread(chat_id, true);
+        }
+    }
+
     pub(crate) fn delete_chat_history(&self, chat_id: i64, revoke: bool) {
         if !self.is_ready() || chat_id == 0 {
             return;
@@ -2373,6 +2885,78 @@ impl ClientInner {
             Map::from_iter([("chat_id".to_owned(), int53_value(chat_id))]),
             Pending::Ignore,
         );
+    }
+
+    pub(crate) fn add_chat_members(&self, chat_id: i64, user_ids: Vec<i64>) {
+        if !self.is_ready() || chat_id == 0 {
+            return;
+        }
+        let chat = self.state.lock().unwrap().chats.get(&chat_id).cloned();
+        let Some(chat) = chat.filter(|chat| chat.can_invite_users && chat.can_leave) else {
+            return;
+        };
+        let me_id = self.state.lock().unwrap().me.as_ref().map(|user| user.id);
+        let mut user_ids: Vec<i64> = user_ids
+            .into_iter()
+            .filter(|id| *id > 0 && Some(*id) != me_id)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        user_ids.sort_unstable();
+        if user_ids.is_empty() {
+            return;
+        }
+
+        let requests = if chat.is_basic_group {
+            user_ids
+                .iter()
+                .map(|user_id| {
+                    (
+                        "addChatMember",
+                        Map::from_iter([
+                            ("chat_id".to_owned(), int53_value(chat_id)),
+                            ("user_id".to_owned(), int53_value(*user_id)),
+                            ("forward_limit".to_owned(), json!(0)),
+                        ]),
+                        vec![*user_id],
+                    )
+                })
+                .collect::<Vec<_>>()
+        } else {
+            let max_members = if chat.is_channel { 100 } else { 20 };
+            user_ids
+                .chunks(max_members)
+                .map(|user_ids| {
+                    (
+                        "addChatMembers",
+                        Map::from_iter([
+                            ("chat_id".to_owned(), int53_value(chat_id)),
+                            ("user_ids".to_owned(), json!(user_ids)),
+                        ]),
+                        user_ids.to_vec(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let operation_id = self.next_member_add_id.fetch_add(1, Ordering::Relaxed);
+        self.state.lock().unwrap().member_adds.insert(
+            operation_id,
+            MemberAddState {
+                pending: requests.len(),
+                failures: Vec::new(),
+            },
+        );
+        for (method, params, requested_user_ids) in requests {
+            self.send_request(
+                method,
+                params,
+                Pending::AddChatMembers {
+                    chat_id,
+                    operation_id,
+                    requested_user_ids,
+                },
+            );
+        }
     }
 
     pub(crate) fn read_chat_from_list(&self, chat_id: i64) {
@@ -2931,6 +3515,52 @@ impl ClientInner {
             ]),
             Pending::Ignore,
         );
+    }
+
+    pub(crate) fn submit_authorization_input(&self, input: String) -> bool {
+        if input.trim().is_empty() {
+            return false;
+        }
+        match self.authorization_state() {
+            AuthState::WaitPhoneNumber => {
+                if j::normalize_phone(&input).is_none() {
+                    self.observer.on_error(
+                        "Некорректный номер. Введите номер в международном формате, \
+                         например +7 999 123-45-67."
+                            .to_owned(),
+                    );
+                    false
+                } else {
+                    self.submit_phone(input);
+                    true
+                }
+            }
+            AuthState::WaitEmailAddress => {
+                self.submit_email(input.trim().to_owned());
+                true
+            }
+            AuthState::WaitEmailCode => {
+                self.submit_email_code(input.trim().to_owned());
+                true
+            }
+            AuthState::WaitCode => {
+                self.submit_code(input.trim().to_owned());
+                true
+            }
+            AuthState::WaitPassword => {
+                self.submit_password(input);
+                true
+            }
+            AuthState::WaitRegistration => {
+                if let Some((first_name, last_name)) = j::registration_name_parts(&input) {
+                    self.register_user(first_name, last_name);
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn submit_email(&self, email: String) {
