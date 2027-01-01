@@ -8,7 +8,7 @@ struct ChatListView: View {
     @State private var showContacts = false
 
     @Binding var showArchive: Bool
-    @State private var showSettings = false
+    @State private var showGlobalSearch = false
     @Environment(\.rustgramAppearance) private var appearance
 
     private var searchQuery: String {
@@ -120,18 +120,18 @@ struct ChatListView: View {
             }
             .rustgramNavigationSurface()
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        showSettings = true
-                    } label: {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.body.weight(.medium))
-                    }
-                    .accessibilityLabel("Настройки")
-                }
                 ToolbarItem(placement: .principal) {
                     Text(showArchive ? "Архив" : "Чаты")
                         .font(.system(.headline, design: appearance.typeDesign).bold())
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showGlobalSearch = true
+                    } label: {
+                        Image(systemName: "magnifyingglass")
+                            .font(.body.weight(.medium))
+                    }
+                    .accessibilityLabel("Поиск Telegram")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -165,12 +165,9 @@ struct ChatListView: View {
                     ContactsView(model: model)
                 }
             }
-            .sheet(isPresented: $showSettings) {
+            .sheet(isPresented: $showGlobalSearch) {
                 NavigationStack {
-                    SettingsView(model: model) {
-                        model.loadArchivedChats()
-                        showArchive = true
-                    }
+                    SearchView(model: model)
                 }
             }
         }

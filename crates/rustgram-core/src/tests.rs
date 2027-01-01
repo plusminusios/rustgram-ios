@@ -90,6 +90,7 @@ struct ObserverState {
     created_group_chats: Vec<ChatInfo>,
     messages_changed: Vec<i64>,
     topics_changed: Vec<i64>,
+    calls_changed: usize,
     errors: Vec<String>,
 }
 
@@ -132,6 +133,10 @@ impl ClientObserver for RecordingObserver {
 
     fn on_topics_changed(&self, chat_id: i64) {
         self.state.lock().unwrap().topics_changed.push(chat_id);
+    }
+
+    fn on_calls_changed(&self) {
+        self.state.lock().unwrap().calls_changed += 1;
     }
 
     fn on_error(&self, message: String) {
@@ -2378,6 +2383,78 @@ fn chat_history_response_is_merged_into_cache() {
 }
 
 #[test]
+fn call_history_uses_tdlib_paging_and_missed_filter() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+
+    client.load_call_history(false);
+    let request = transport
+        .wait_for_request("searchCallMessages")
+        .expect("история звонков должна загружаться через TDLib");
+    assert_eq!(request["offset"], "");
+    assert_eq!(request["limit"], 50);
+    assert_eq!(request["only_missed"], false);
+
+    transport.push(json!({
+        "@type": "foundMessages",
+        "@extra": request["@extra"],
+        "total_count": 2,
+        "next_offset": "next-page",
+        "messages": [
+            {
+                "@type": "message", "id": 18, "chat_id": 42, "date": 1700000010,
+                "is_outgoing": false,
+                "content": {
+                    "@type": "messageCall", "unique_id": "180", "is_video": true,
+                    "discard_reason": {"@type": "callDiscardReasonMissed"}, "duration": 0
+                }
+            },
+            {
+                "@type": "message", "id": 17, "chat_id": 43, "date": 1700000000,
+                "is_outgoing": true,
+                "content": {
+                    "@type": "messageCall", "unique_id": "170", "is_video": false,
+                    "discard_reason": {"@type": "callDiscardReasonHungUp"}, "duration": 32
+                }
+            }
+        ]
+    }));
+
+    assert!(wait_until(|| (client.call_history().len() == 2).then_some(())).is_some());
+    let history = client.call_history();
+    assert_eq!(history[0].chat_id, 42);
+    assert!(history[0].is_video);
+    assert!(history[0].is_missed);
+    assert!(!history[0].is_outgoing);
+    assert_eq!(history[1].duration, 32);
+    assert!(history[1].is_outgoing);
+    assert!(client.call_history_has_more());
+
+    client.load_more_call_history();
+    let requests = transport.requests_named("searchCallMessages");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1]["offset"], "next-page");
+    assert_eq!(requests[1]["only_missed"], false);
+
+    transport.push(json!({
+        "@type": "foundMessages",
+        "@extra": requests[1]["@extra"],
+        "total_count": 2,
+        "next_offset": "",
+        "messages": []
+    }));
+    assert!(wait_until(|| (!client.call_history_is_loading()).then_some(())).is_some());
+    assert!(!client.call_history_has_more());
+
+    client.load_call_history(true);
+    let requests = transport.requests_named("searchCallMessages");
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[2]["offset"], "");
+    assert_eq!(requests[2]["only_missed"], true);
+    assert!(observer.snapshot().calls_changed > 0);
+}
+
+#[test]
 fn photo_message_exposes_media_metadata() {
     let (client, transport, observer) = setup();
     complete_login(&transport, &observer);
@@ -2579,8 +2656,11 @@ fn sending_photo_shows_local_preview_and_uses_input_file_local() {
         .expect("sendMessage с фото должен быть отправлен");
     let content = &request["input_message_content"];
     assert_eq!(content["@type"], "inputMessagePhoto");
-    assert_eq!(content["photo"]["@type"], "inputFileLocal");
-    assert_eq!(content["photo"]["path"], path_string);
+    assert_eq!(content["photo"]["@type"], "inputPhoto");
+    assert_eq!(content["photo"]["photo"]["@type"], "inputFileLocal");
+    assert_eq!(content["photo"]["photo"]["path"], path_string);
+    assert!(content["photo"].get("thumbnail").is_some());
+    assert!(content.get("self_destruct_type").is_some());
     assert_eq!(content["caption"]["text"], "Подпись");
 
     let messages = client.messages(-1001234567890, 0, 10);
@@ -2592,6 +2672,66 @@ fn sending_photo_shows_local_preview_and_uses_input_file_local() {
     );
     assert_eq!(messages[0].text, "Подпись");
     assert!(messages[0].is_pending);
+
+    std::fs::remove_dir_all(&directory).ok();
+}
+
+#[test]
+fn sending_video_and_document_uses_tdlib_input_wrappers() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+
+    let directory = std::env::temp_dir().join(format!(
+        "rustgram-media-schema-{}-{:?}",
+        std::process::id(),
+        thread::current().id()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let video_path = directory.join("video.mov");
+    let document_path = directory.join("document.pdf");
+    std::fs::write(&video_path, b"video").unwrap();
+    std::fs::write(&document_path, b"document").unwrap();
+
+    client.send_video(
+        -1001234567890,
+        0,
+        video_path.to_string_lossy().into_owned(),
+        String::new(),
+        0,
+    );
+    let video_request = transport
+        .wait_for_request("sendMessage")
+        .expect("отправка видео должна вызывать TDLib");
+    let video = &video_request["input_message_content"];
+    assert_eq!(video["@type"], "inputMessageVideo");
+    assert_eq!(video["video"]["@type"], "inputVideo");
+    assert_eq!(video["video"]["video"]["@type"], "inputFileLocal");
+    assert_eq!(
+        video["video"]["video"]["path"],
+        video_path.to_string_lossy().as_ref()
+    );
+    assert!(video["video"].get("thumbnail").is_some());
+    assert!(video.get("self_destruct_type").is_some());
+
+    client.send_document(
+        -1001234567890,
+        0,
+        document_path.to_string_lossy().into_owned(),
+        String::new(),
+        0,
+    );
+    let requests = transport.requests_named("sendMessage");
+    assert_eq!(requests.len(), 2);
+    let document_request = requests.last().unwrap();
+    let document = &document_request["input_message_content"];
+    assert_eq!(document["@type"], "inputMessageDocument");
+    assert_eq!(document["document"]["@type"], "inputDocument");
+    assert_eq!(document["document"]["document"]["@type"], "inputFileLocal");
+    assert_eq!(
+        document["document"]["document"]["path"],
+        document_path.to_string_lossy().as_ref()
+    );
+    assert!(document["document"].get("thumbnail").is_some());
 
     std::fs::remove_dir_all(&directory).ok();
 }

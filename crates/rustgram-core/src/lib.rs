@@ -37,7 +37,7 @@ use transport::JsonTransport;
 uniffi::setup_scaffolding!();
 
 pub use model::{
-    AuthState as TelegramAuthState, ChatInfo as TelegramChat, ChatNotificationMode,
+    AuthState as TelegramAuthState, CallInfo, ChatInfo as TelegramChat, ChatNotificationMode,
     ClientConfig as TelegramConfig, ClientObserver as TelegramClientObserver,
     MessageInfo as TelegramMessage, TopicInfo as TelegramTopic, UserInfo as TelegramUser,
 };
@@ -257,6 +257,30 @@ impl TelegramClient {
 
     pub fn load_received_gifts(&self) {
         self.inner.load_received_gifts();
+    }
+
+    pub fn call_history(&self) -> Vec<CallInfo> {
+        self.inner.call_history()
+    }
+
+    pub fn call_history_is_loading(&self) -> bool {
+        self.inner.call_history_is_loading()
+    }
+
+    pub fn call_history_has_more(&self) -> bool {
+        self.inner.call_history_has_more()
+    }
+
+    pub fn load_call_history(&self, only_missed: bool) {
+        self.inner.load_call_history(only_missed);
+    }
+
+    pub fn refresh_call_history(&self, only_missed: bool) {
+        self.inner.refresh_call_history(only_missed);
+    }
+
+    pub fn load_more_call_history(&self) {
+        self.inner.load_more_call_history();
     }
 
     /// Открыть чат или форум-топик: загрузить историю и отметить прочитанным.

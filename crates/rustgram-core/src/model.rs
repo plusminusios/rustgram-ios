@@ -290,6 +290,19 @@ pub struct MessageInfo {
     pub reactions: Vec<ReactionInfo>,
 }
 
+/// Запись истории личных звонков TDLib.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct CallInfo {
+    pub id: String,
+    pub message_id: i64,
+    pub chat_id: i64,
+    pub date: i64,
+    pub duration: i64,
+    pub is_video: bool,
+    pub is_missed: bool,
+    pub is_outgoing: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct UserInfo {
     pub id: i64,
@@ -316,5 +329,6 @@ pub trait ClientObserver: Send + Sync {
     fn on_group_chat_created(&self, chat: ChatInfo);
     fn on_messages_changed(&self, chat_id: i64);
     fn on_topics_changed(&self, chat_id: i64);
+    fn on_calls_changed(&self);
     fn on_error(&self, message: String);
 }

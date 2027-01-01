@@ -34,6 +34,10 @@ final class AppModel: ObservableObject {
     @Published private(set) var gifts: [GiftInfo] = []
     @Published private(set) var receivedGifts: [ReceivedGiftInfo] = []
     @Published private(set) var contacts: [UserInfo] = []
+    @Published private(set) var callHistory: [CallInfo] = []
+    @Published private(set) var isLoadingCallHistory = false
+    @Published private(set) var hasMoreCallHistory = false
+    @Published private(set) var hasLoadedCallHistory = false
     // MARK: Плагины exteraGram
     @Published private(set) var plugins: [PluginInfo] = []
     @Published private(set) var pluginsEngineEnabled = false
@@ -51,6 +55,7 @@ final class AppModel: ObservableObject {
     private var messageLimit = 100
     private var submitTimeout: DispatchWorkItem?
     private var lastRestart = Date.distantPast
+    private var callHistoryFilter: Bool?
 
     init() {
         // Configuration Manager: Documents/config — переживает обновления
@@ -213,6 +218,11 @@ final class AppModel: ObservableObject {
             pinnedMessage = nil
             gifts = []
             receivedGifts = []
+            callHistory = []
+            isLoadingCallHistory = false
+            hasMoreCallHistory = false
+            hasLoadedCallHistory = false
+            callHistoryFilter = nil
             replyToMessage = nil
             editingMessage = nil
             hasMoreHistory = false
@@ -853,6 +863,36 @@ final class AppModel: ObservableObject {
         receivedGifts = client.receivedGifts()
     }
 
+    func loadCallHistory(onlyMissed: Bool) {
+        guard callHistoryFilter != onlyMissed || !hasLoadedCallHistory else { return }
+        callHistoryFilter = onlyMissed
+        client.loadCallHistory(onlyMissed: onlyMissed)
+        applyCallsChanged()
+    }
+
+    func loadMoreCallHistory() {
+        guard hasMoreCallHistory, !isLoadingCallHistory else { return }
+        client.loadMoreCallHistory()
+        applyCallsChanged()
+    }
+
+    func refreshCallHistory() {
+        guard let callHistoryFilter else { return }
+        client.refreshCallHistory(onlyMissed: callHistoryFilter)
+        applyCallsChanged()
+    }
+
+    func callChat(for call: CallInfo) -> ChatInfo? {
+        chats.first { $0.id == call.chatId }
+    }
+
+    fileprivate func applyCallsChanged() {
+        callHistory = client.callHistory()
+        isLoadingCallHistory = client.callHistoryIsLoading()
+        hasMoreCallHistory = client.callHistoryHasMore()
+        hasLoadedCallHistory = !isLoadingCallHistory
+    }
+
     func loadContacts() {
         client.loadContacts()
         contacts = client.contacts()
@@ -1114,6 +1154,7 @@ private enum ClientEvent {
     case groupChatCreated(ChatInfo)
     case messages(Int64)
     case topics(Int64)
+    case calls
     case error(String)
 }
 
@@ -1160,6 +1201,10 @@ private final class WeakClientObserver: ClientObserver, @unchecked Sendable {
         deliver(.topics(chatId))
     }
 
+    func onCallsChanged() {
+        deliver(.calls)
+    }
+
     func onError(message: String) {
         deliver(.error(message))
     }
@@ -1188,6 +1233,8 @@ private final class WeakClientObserver: ClientObserver, @unchecked Sendable {
                 target.applyMessagesChanged(chatId)
             case let .topics(chatId):
                 target.applyTopicsChanged(chatId)
+            case .calls:
+                target.applyCallsChanged()
             case let .error(message):
                 target.applyError(message)
             }

@@ -60,7 +60,7 @@ struct ContactsView: View {
         }
         .scrollContentBackground(.hidden)
         .background(RustgramBackdrop())
-        .navigationTitle("Новый чат")
+        .navigationTitle(embeddedInTab ? "Контакты" : "Новый чат")
         .searchable(text: $query, prompt: "Имя, username или телефон")
         .navigationDestination(isPresented: $showsChat) {
             if let openedChat { ChatView(model: model, chat: openedChat) }

@@ -4,8 +4,8 @@
 //! числовые поля читаются через `as_i64_flex`.
 
 use crate::model::{
-    AuthState, ChatInfo, ChatNotificationMode, GiftInfo, MessageInfo, MessageKind, ReactionInfo,
-    ReceivedGiftInfo, TopicInfo, UserInfo,
+    AuthState, CallInfo, ChatInfo, ChatNotificationMode, GiftInfo, MessageInfo, MessageKind,
+    ReactionInfo, ReceivedGiftInfo, TopicInfo, UserInfo,
 };
 use serde_json::{Value, json};
 
@@ -508,14 +508,14 @@ pub fn message_preview(content: &Value) -> Option<String> {
             .get("poll")
             .and_then(|poll| get_str(poll, "question"))
             .map(|question| format!("📊 {question}")),
-        "messageCall" => content.get("call").map(|call| {
-            let duration = get_i64(call, "duration").unwrap_or(0);
-            if duration > 0 {
+        "messageCall" => {
+            let duration = get_i64(content, "duration").unwrap_or(0);
+            Some(if duration > 0 {
                 format!("📞 Звонок, {duration} с")
             } else {
                 "📞 Звонок".to_owned()
-            }
-        }),
+            })
+        }
         _ => None,
     };
 
@@ -745,10 +745,7 @@ fn media_info(content: &Value) -> Option<MediaInfo> {
             kind: MessageKind::Call,
             path: None,
             file_name: None,
-            duration: content
-                .get("call")
-                .and_then(|call| get_i64(call, "duration"))
-                .unwrap_or(0),
+            duration: get_i64(content, "duration").unwrap_or(0),
             width: 0,
             height: 0,
             file_id: 0,
@@ -875,6 +872,32 @@ pub fn parse_message(
         is_edited,
         reactions,
     }
+}
+
+pub fn parse_call(value: &Value) -> Option<CallInfo> {
+    let content = value.get("content")?;
+    if type_of(content) != "messageCall" {
+        return None;
+    }
+    let chat_id = get_i64(value, "chat_id")?;
+    let message_id = get_i64(value, "id")?;
+    let reason = content
+        .get("discard_reason")
+        .map(type_of)
+        .unwrap_or_default();
+    Some(CallInfo {
+        id: format!("{chat_id}:{message_id}"),
+        message_id,
+        chat_id,
+        date: get_i64(value, "date").unwrap_or(0),
+        duration: get_i64(content, "duration").unwrap_or(0),
+        is_video: get_bool(content, "is_video"),
+        is_missed: matches!(
+            reason,
+            "callDiscardReasonMissed" | "callDiscardReasonDeclined"
+        ),
+        is_outgoing: get_bool(value, "is_outgoing"),
+    })
 }
 
 pub fn full_name(user: &UserInfo) -> String {

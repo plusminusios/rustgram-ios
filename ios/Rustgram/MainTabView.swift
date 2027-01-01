@@ -2,7 +2,7 @@ import SwiftUI
 
 struct MainTabView: View {
     @ObservedObject var model: AppModel
-    @State private var selectedTab = 1
+    @State private var selectedTab = 2
     @State private var showArchive = false
     @AppStorage("animationsEnabled") private var animationsEnabled = true
 
@@ -16,24 +16,26 @@ struct MainTabView: View {
             }
             .tag(0)
 
+            NavigationStack {
+                CallHistoryView(model: model)
+            }
+            .tabItem {
+                Label("Звонки", systemImage: selectedTab == 1 ? "phone.fill" : "phone")
+            }
+            .tag(1)
+
             ChatListView(model: model, showArchive: $showArchive)
                 .tabItem {
-                    Label("Чаты", systemImage: selectedTab == 1 ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right")
+                    Label("Чаты", systemImage: selectedTab == 2 ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right")
                 }
                 .badge(model.mainChats.reduce(0) { $0 + Int($1.unreadCount) })
-                .tag(1)
-
-            NavigationStack { SearchView(model: model) }
-            .tabItem {
-                Label("Поиск", systemImage: "magnifyingglass")
-            }
-            .tag(2)
+                .tag(2)
 
             NavigationStack {
                 SettingsView(model: model) {
                     model.loadArchivedChats()
                     showArchive = true
-                    selectedTab = 1
+                    selectedTab = 2
                 }
             }
             .tabItem {

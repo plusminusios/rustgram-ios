@@ -12,8 +12,8 @@ use serde_json::{Map, Value, json};
 
 use crate::json as j;
 use crate::model::{
-    AuthState, ChatInfo, ChatNotificationMode, ClientConfig, ClientObserver, GiftInfo, MessageInfo,
-    MessageKind, ReceivedGiftInfo, TopicInfo, UserInfo,
+    AuthState, CallInfo, ChatInfo, ChatNotificationMode, ClientConfig, ClientObserver, GiftInfo,
+    MessageInfo, MessageKind, ReceivedGiftInfo, TopicInfo, UserInfo,
 };
 use crate::plugin::PluginManager;
 use crate::transport::JsonTransport;
@@ -81,6 +81,12 @@ struct State {
     member_adds: HashMap<u64, MemberAddState>,
     gifts: Vec<GiftInfo>,
     received_gifts: Vec<ReceivedGiftInfo>,
+    call_history: Vec<CallInfo>,
+    call_history_offset: String,
+    call_history_loading: bool,
+    call_history_has_more: bool,
+    call_history_missed_only: bool,
+    call_history_generation: u64,
 }
 
 enum Pending {
@@ -145,6 +151,10 @@ enum Pending {
     },
     GetAvailableGifts,
     GetReceivedGifts,
+    SearchCallMessages {
+        generation: u64,
+        only_missed: bool,
+    },
     GetUser {
         user_id: i64,
     },
@@ -292,8 +302,24 @@ impl ClientInner {
 
         match pending {
             Some(Pending::GetChat) => {
-                if j::type_of(&value) == "chat" && self.apply_chat(&value) {
-                    self.observer.on_chats_changed();
+                if j::type_of(&value) == "chat" {
+                    let changed = self.apply_chat(&value);
+                    if changed {
+                        self.observer.on_chats_changed();
+                    }
+                    let is_call_chat = self
+                        .state
+                        .lock()
+                        .map(|state| {
+                            state
+                                .call_history
+                                .iter()
+                                .any(|call| Some(call.chat_id) == j::get_i64(&value, "id"))
+                        })
+                        .unwrap_or(false);
+                    if is_call_chat {
+                        self.observer.on_calls_changed();
+                    }
                 }
             }
             Some(Pending::CreatePrivateChat) => {
@@ -713,6 +739,56 @@ impl ClientInner {
                     self.observer.on_chats_changed();
                 }
             }
+            Some(Pending::SearchCallMessages {
+                generation,
+                only_missed,
+            }) => {
+                let messages = value
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let next_offset = j::get_str(&value, "next_offset")
+                    .unwrap_or_default()
+                    .to_owned();
+                let missing_chat_ids = {
+                    let mut state = self.state.lock().unwrap();
+                    if state.call_history_generation != generation
+                        || state.call_history_missed_only != only_missed
+                    {
+                        return;
+                    }
+                    for message in messages {
+                        if let Some(call) = j::parse_call(&message)
+                            && !state.call_history.iter().any(|saved| {
+                                saved.chat_id == call.chat_id && saved.message_id == call.message_id
+                            })
+                        {
+                            state.call_history.push(call);
+                        }
+                    }
+                    state
+                        .call_history
+                        .sort_by_key(|call| Reverse((call.date, call.message_id)));
+                    state.call_history_offset = next_offset;
+                    state.call_history_has_more = !state.call_history_offset.is_empty();
+                    state.call_history_loading = false;
+                    state
+                        .call_history
+                        .iter()
+                        .map(|call| call.chat_id)
+                        .filter(|chat_id| !state.chats.contains_key(chat_id))
+                        .collect::<HashSet<_>>()
+                };
+                for chat_id in missing_chat_ids {
+                    self.send_request(
+                        "getChat",
+                        Map::from_iter([("chat_id".to_owned(), int53_value(chat_id))]),
+                        Pending::GetChat,
+                    );
+                }
+                self.observer.on_calls_changed();
+            }
             Some(Pending::SendMessage { local_id }) => {
                 // TDLib принял сообщение и вернул его временную версию.
                 // Убираем локальный «призрак», чтобы не было дубля.
@@ -938,6 +1014,18 @@ impl ClientInner {
             Some(Pending::GetUser { .. }) => {
                 // Фоновая догрузка присутствия: тихая неудача, без алерта.
                 return;
+            }
+            Some(Pending::SearchCallMessages { generation, .. }) => {
+                if let Ok(mut state) = self.state.lock()
+                    && state.call_history_generation == generation
+                {
+                    state.call_history_loading = false;
+                    state.call_history_has_more = false;
+                }
+                self.observer.on_calls_changed();
+                if code == 404 {
+                    return;
+                }
             }
             _ => {}
         }
@@ -2429,6 +2517,95 @@ impl ClientInner {
         self.state.lock().unwrap().received_gifts.clone()
     }
 
+    pub(crate) fn call_history(&self) -> Vec<CallInfo> {
+        self.state
+            .lock()
+            .map(|state| state.call_history.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn call_history_is_loading(&self) -> bool {
+        self.state
+            .lock()
+            .map(|state| state.call_history_loading)
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn call_history_has_more(&self) -> bool {
+        self.state
+            .lock()
+            .map(|state| state.call_history_has_more)
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn load_call_history(&self, only_missed: bool) {
+        if !self.is_ready() {
+            return;
+        }
+        let generation = {
+            let mut state = self.state.lock().unwrap();
+            if state.call_history_missed_only == only_missed && state.call_history_loading {
+                return;
+            }
+            state.call_history_generation += 1;
+            state.call_history_missed_only = only_missed;
+            state.call_history.clear();
+            state.call_history_offset.clear();
+            state.call_history_loading = true;
+            state.call_history_has_more = true;
+            state.call_history_generation
+        };
+        self.request_call_history_page(generation, only_missed, String::new());
+    }
+
+    pub(crate) fn refresh_call_history(&self, only_missed: bool) {
+        if !self.is_ready() {
+            return;
+        }
+        let generation = {
+            let mut state = self.state.lock().unwrap();
+            state.call_history_missed_only = only_missed;
+            state.call_history_generation += 1;
+            state.call_history.clear();
+            state.call_history_offset.clear();
+            state.call_history_loading = true;
+            state.call_history_has_more = true;
+            state.call_history_generation
+        };
+        self.request_call_history_page(generation, only_missed, String::new());
+    }
+
+    pub(crate) fn load_more_call_history(&self) {
+        let (generation, only_missed, offset) = {
+            let mut state = self.state.lock().unwrap();
+            if state.call_history_loading || !state.call_history_has_more {
+                return;
+            }
+            state.call_history_loading = true;
+            (
+                state.call_history_generation,
+                state.call_history_missed_only,
+                state.call_history_offset.clone(),
+            )
+        };
+        self.request_call_history_page(generation, only_missed, offset);
+    }
+
+    fn request_call_history_page(&self, generation: u64, only_missed: bool, offset: String) {
+        self.send_request(
+            "searchCallMessages",
+            Map::from_iter([
+                ("offset".to_owned(), json!(offset)),
+                ("limit".to_owned(), json!(50)),
+                ("only_missed".to_owned(), json!(only_missed)),
+            ]),
+            Pending::SearchCallMessages {
+                generation,
+                only_missed,
+            },
+        );
+    }
+
     pub(crate) fn load_received_gifts(&self) {
         if !self.is_ready() {
             return;
@@ -3355,28 +3532,48 @@ impl ClientInner {
         let content = match kind {
             MessageKind::Photo => json!({
                 "@type": "inputMessagePhoto",
-                "photo": {"@type": "inputFileLocal", "path": path},
+                "photo": {
+                    "@type": "inputPhoto",
+                    "photo": {"@type": "inputFileLocal", "path": path},
+                    "thumbnail": null,
+                    "video": null,
+                    "added_sticker_file_ids": [],
+                    "width": 0,
+                    "height": 0
+                },
                 "caption": formatted_caption,
-                "width": 0,
-                "height": 0,
                 "show_caption_above_media": false,
+                "self_destruct_type": null,
                 "has_spoiler": false
             }),
             MessageKind::Video => json!({
                 "@type": "inputMessageVideo",
-                "video": {"@type": "inputFileLocal", "path": path},
+                "video": {
+                    "@type": "inputVideo",
+                    "video": {"@type": "inputFileLocal", "path": path},
+                    "thumbnail": null,
+                    "cover": null,
+                    "start_timestamp": 0,
+                    "added_sticker_file_ids": [],
+                    "duration": 0,
+                    "width": 0,
+                    "height": 0,
+                    "supports_streaming": true
+                },
                 "caption": formatted_caption,
-                "duration": 0,
-                "width": 0,
-                "height": 0,
-                "supports_streaming": true,
-                "show_caption_above_media": false
+                "show_caption_above_media": false,
+                "self_destruct_type": null,
+                "has_spoiler": false
             }),
             _ => json!({
                 "@type": "inputMessageDocument",
-                "document": {"@type": "inputFileLocal", "path": path},
+                "document": {
+                    "@type": "inputDocument",
+                    "document": {"@type": "inputFileLocal", "path": path},
+                    "thumbnail": null,
+                    "disable_content_type_detection": false
+                },
                 "caption": formatted_caption,
-                "disable_content_type_detection": false
             }),
         };
         self.send_request(
