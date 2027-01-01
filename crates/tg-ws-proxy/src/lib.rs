@@ -235,6 +235,18 @@ impl ProxyController {
     ///
     /// `factory` вызывается при старте и при каждом восстановлении upstream.
     pub fn start(config: WsProxyConfig, factory: UpstreamFactory) -> Result<Arc<Self>, String> {
+        let bind_addr: std::net::SocketAddr = config
+            .bind
+            .parse()
+            .map_err(|error| format!("неверный bind-адрес: {error}"))?;
+        let has_auth_token = config
+            .auth_token
+            .as_deref()
+            .is_some_and(|token| !token.trim().is_empty());
+        if !bind_addr.ip().is_loopback() && !has_auth_token {
+            return Err("для bind-адреса вне localhost требуется токен доступа".to_string());
+        }
+
         let stats = Arc::new(WsProxyStats::default());
         let config_bind = config.bind.clone();
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -356,5 +368,37 @@ mod backoff_tests {
             assert!(delay >= base.mul_f64(0.74), "ниже джиттера: {delay:?}");
             assert!(delay <= base.mul_f64(1.26), "выше джиттера: {delay:?}");
         }
+    }
+
+    #[test]
+    fn public_bind_requires_authentication() {
+        let config = WsProxyConfig {
+            bind: "0.0.0.0:8085".to_string(),
+            ..WsProxyConfig::default()
+        };
+        let factory: UpstreamFactory = Arc::new(|| Err("not expected".to_string()));
+
+        let error = match ProxyController::start(config, Arc::clone(&factory)) {
+            Ok(controller) => {
+                controller.stop();
+                panic!("публичный bind без токена должен быть отклонён");
+            }
+            Err(error) => error,
+        };
+        assert!(error.contains("требуется токен"));
+
+        let config = WsProxyConfig {
+            bind: "0.0.0.0:8085".to_string(),
+            auth_token: Some("  ".to_string()),
+            ..WsProxyConfig::default()
+        };
+        let error = match ProxyController::start(config, factory) {
+            Ok(controller) => {
+                controller.stop();
+                panic!("пустой токен не должен открывать публичный bind");
+            }
+            Err(error) => error,
+        };
+        assert!(error.contains("требуется токен"));
     }
 }

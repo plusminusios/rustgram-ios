@@ -319,6 +319,15 @@ fn complete_login(transport: &ScriptedTransport, observer: &RecordingObserver) {
             .then_some(()))
         .is_some()
     );
+    let load = wait_until(|| transport.requests_named("loadChats").into_iter().next())
+        .expect("первая страница чатов должна загружаться после авторизации");
+    transport.push(json!({ "@type": "ok", "@extra": load["@extra"].clone() }));
+    let get_chats = wait_until(|| transport.requests_named("getChats").into_iter().next())
+        .expect("getChats должен читать загруженную страницу");
+    transport.push(json!({
+        "@type": "chats", "@extra": get_chats["@extra"].clone(),
+        "chat_ids": [], "total_count": get_chats["limit"].as_i64().unwrap() + 1
+    }));
 }
 
 #[test]
@@ -2167,16 +2176,6 @@ fn load_chats_requests_next_page_after_last_cached_chat() {
     let (client, transport, observer) = setup();
     complete_login(&transport, &observer);
 
-    // Сбрасываем флаг загрузки, отвечая на первоначальный getChats.
-    let initial = transport
-        .wait_for_request("getChats")
-        .expect("первый getChats должен быть отправлен");
-    transport.push(json!({
-        "@type": "chats",
-        "@extra": initial["@extra"].clone(),
-        "chat_ids": []
-    }));
-
     transport.push(json!({
         "@type": "updateNewChat",
         "chat": chat(-1001, "Свежий", 10)
@@ -2190,10 +2189,24 @@ fn load_chats_requests_next_page_after_last_cached_chat() {
         "оба чата должны попасть в кеш"
     );
 
-    // Вызываем загрузку ещё раз — лимит должен вырасти на размер страницы,
-    // а удалённых из схемы полей offset_* быть не должно.
+    // Запрашиваем следующую страницу. loadChats наполняет локальный кеш,
+    // затем getChats выдаёт накопленную страницу без устаревших offset полей.
+    let previous_loads = transport.requests_named("loadChats").len();
+    let previous_get_chats = transport.requests_named("getChats").len();
     client.load_chats();
-    let requests = transport.requests_named("getChats");
+    let load = wait_until(|| {
+        transport
+            .requests_named("loadChats")
+            .get(previous_loads)
+            .cloned()
+    })
+    .expect("loadChats должен запросить следующую страницу");
+    transport.push(json!({ "@type": "ok", "@extra": load["@extra"].clone() }));
+    let requests = wait_until(|| {
+        let requests = transport.requests_named("getChats");
+        (requests.len() > previous_get_chats).then_some(requests)
+    })
+    .expect("getChats должен запросить накопленные чаты");
     let next = requests.last().unwrap();
     assert!(
         next.get("offset_order").is_none(),
@@ -2204,8 +2217,125 @@ fn load_chats_requests_next_page_after_last_cached_chat() {
         "offset_chat_id удалён из схемы getChats"
     );
     assert_eq!(next["chat_list"]["@type"], "chatListMain");
-    // 2 чата в кеше + 50 размер страницы.
-    assert_eq!(next["limit"], 52);
+    assert_eq!(next["limit"], 100);
+    assert!(client.has_more_chats(false));
+
+    transport.push(json!({
+        "@type": "chats",
+        "@extra": next["@extra"].clone(),
+        "chat_ids": []
+    }));
+    assert!(wait_until(|| (!client.is_loading_chats(false)).then_some(())).is_some());
+    assert!(client.has_more_chats(false));
+
+    let previous_loads = transport.requests_named("loadChats").len();
+    let previous_get_chats = transport.requests_named("getChats").len();
+    client.load_chats();
+    let load = wait_until(|| {
+        transport
+            .requests_named("loadChats")
+            .get(previous_loads)
+            .cloned()
+    })
+    .expect("должна загрузиться третья страница");
+    transport.push(json!({ "@type": "ok", "@extra": load["@extra"].clone() }));
+    let third_page = wait_until(|| {
+        let requests = transport.requests_named("getChats");
+        (requests.len() > previous_get_chats).then(|| requests.last().unwrap().clone())
+    })
+    .expect("третья страница должна быть запрошена после loadChats");
+    assert_eq!(third_page["limit"], 150);
+}
+
+#[test]
+fn load_chats_marks_list_exhausted_after_tdlib_end_response() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+    assert!(wait_until(|| (!client.is_loading_chats(false)).then_some(())).is_some());
+
+    assert!(client.has_more_chats(false));
+    client.load_chats();
+    let load = wait_until(|| transport.requests_named("loadChats").get(1).cloned())
+        .expect("должна начаться следующая загрузка");
+    transport.push(json!({
+        "@type": "error",
+        "@extra": load["@extra"].clone(),
+        "code": 404,
+        "message": "Chat list is fully loaded"
+    }));
+    let get_chats = wait_until(|| {
+        transport
+            .requests_named("getChats")
+            .into_iter()
+            .find(|request| {
+                request["chat_list"]["@type"] == "chatListMain" && request["limit"] == 100
+            })
+    })
+    .expect("конец loadChats должен зафиксироваться через getChats");
+    transport.push(json!({
+        "@type": "chats",
+        "@extra": get_chats["@extra"].clone(),
+        "chat_ids": [],
+        "total_count": 51
+    }));
+    assert!(wait_until(|| (!client.is_loading_chats(false)).then_some(())).is_some());
+    assert!(!client.has_more_chats(false));
+
+    let request_count = transport.requests_named("loadChats").len();
+    client.load_chats();
+    assert_eq!(transport.requests_named("loadChats").len(), request_count);
+}
+
+#[test]
+fn chat_list_loading_waits_for_all_chat_details() {
+    let (client, transport, observer) = setup();
+    complete_login(&transport, &observer);
+    assert!(wait_until(|| (!client.is_loading_chats(false)).then_some(())).is_some());
+
+    client.load_chats();
+    let load = wait_until(|| transport.requests_named("loadChats").get(1).cloned())
+        .expect("должна начаться следующая загрузка");
+    transport.push(json!({ "@type": "ok", "@extra": load["@extra"].clone() }));
+    let get_chats = wait_until(|| {
+        transport
+            .requests_named("getChats")
+            .into_iter()
+            .find(|request| request["limit"] == 100)
+    })
+    .expect("getChats должен запросить следующую страницу");
+    transport.push(json!({
+        "@type": "chats",
+        "@extra": get_chats["@extra"].clone(),
+        "chat_ids": [-1001, -1002],
+        "total_count": 101
+    }));
+
+    let get_chat_requests = wait_until(|| {
+        let requests = transport.requests_named("getChat");
+        (requests.len() >= 2).then_some(requests)
+    })
+    .expect("для каждого чата страницы нужен getChat");
+    assert!(client.is_loading_chats(false));
+
+    let first = &get_chat_requests[0];
+    let mut first_chat = chat(first["chat_id"].as_i64().unwrap(), "Первый", 10);
+    first_chat["@extra"] = first["@extra"].clone();
+    transport.push(first_chat);
+    assert!(
+        wait_until(|| {
+            (client.chats().len() == 1 && client.is_loading_chats(false)).then_some(())
+        })
+        .is_some()
+    );
+
+    let second = &get_chat_requests[1];
+    transport.push(json!({
+        "@type": "error",
+        "@extra": second["@extra"].clone(),
+        "code": 404,
+        "message": "Chat not found"
+    }));
+    assert!(wait_until(|| (!client.is_loading_chats(false)).then_some(())).is_some());
 }
 
 #[test]
@@ -2256,14 +2386,11 @@ fn archived_chats_request_matches_tdlib_schema() {
         1,
         "пока идёт загрузка архива, повторный запрос не отправляется"
     );
-    let initial_get_chats = transport.requests_named("getChats").len();
-
     transport.push(json!({"@type": "ok", "@extra": load["@extra"]}));
     let archive = wait_until(|| {
         transport
             .requests_named("getChats")
             .into_iter()
-            .skip(initial_get_chats)
             .find(|request| request["chat_list"]["@type"] == "chatListArchive")
     })
     .expect("getChats архива должен быть отправлен после loadChats");

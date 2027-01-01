@@ -10,6 +10,10 @@ final class AppModel: ObservableObject {
     @Published private(set) var authState: AuthState = .waitTdlibParameters
     @Published private(set) var authHint = ""
     @Published private(set) var chats: [ChatInfo] = []
+    @Published private(set) var hasMoreMainChats = true
+    @Published private(set) var hasMoreArchivedChats = true
+    @Published private(set) var isLoadingMainChats = false
+    @Published private(set) var isLoadingArchivedChats = false
     @Published private(set) var messages: [MessageInfo] = []
     @Published private(set) var activeChat: ChatInfo?
     @Published private(set) var activeTopic: TopicInfo?
@@ -56,6 +60,7 @@ final class AppModel: ObservableObject {
     private var submitTimeout: DispatchWorkItem?
     private var lastRestart = Date.distantPast
     private var callHistoryFilter: Bool?
+    private let proxyApplyQueue = DispatchQueue(label: "org.rustgram.proxy-apply", qos: .utility)
 
     init() {
         // Configuration Manager: Documents/config — переживает обновления
@@ -69,6 +74,7 @@ final class AppModel: ObservableObject {
         loadAppearanceFromSettings()
         refreshFromClient()
         refreshPlugins()
+        applyConfiguredProxy()
         client.notifyPluginAppEvent(event: "start")
     }
 
@@ -148,27 +154,54 @@ final class AppModel: ObservableObject {
                                    heartbeatSecs: UInt32,
                                    maxSessions: UInt32,
                                    token: String) {
-        settings.setNetwork(value: UiNetworkSettings(
-            wsProxyEnabled: enabled,
-            wsProxyBind: bind,
-            wsProxyHeartbeatSecs: heartbeatSecs,
-            wsProxyMaxSessions: maxSessions,
-            wsProxyAuthToken: token
-        ))
-        wsProxy.stop()
-        if enabled {
-            if let error = wsProxy.start(bind: bind,
-                                         heartbeatSecs: heartbeatSecs,
-                                         maxSessions: maxSessions,
-                                         authToken: token) {
-                alert = "tg-ws-proxy: \(error)"
+        proxyApplyQueue.async { [weak self] in
+            guard let self else { return }
+            self.settings.setNetwork(value: UiNetworkSettings(
+                wsProxyEnabled: enabled,
+                wsProxyBind: bind,
+                wsProxyHeartbeatSecs: heartbeatSecs,
+                wsProxyMaxSessions: maxSessions,
+                wsProxyAuthToken: token
+            ))
+            self.wsProxy.stop()
+            var startError: String?
+            if enabled {
+                startError = self.wsProxy.start(bind: bind,
+                                                heartbeatSecs: heartbeatSecs,
+                                                maxSessions: maxSessions,
+                                                authToken: token)
+            }
+            let status = self.wsProxy.status()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if let startError {
+                    self.alert = "tg-ws-proxy: \(startError)"
+                }
+                self.wsProxyStatus = status
             }
         }
-        refreshWsProxyStatus()
     }
 
     func refreshWsProxyStatus() {
-        wsProxyStatus = wsProxy.status()
+        let proxy = wsProxy
+        proxyApplyQueue.async { [weak self] in
+            let status = proxy.status()
+            DispatchQueue.main.async { [weak self] in
+                self?.wsProxyStatus = status
+            }
+        }
+    }
+
+    private func applyConfiguredProxy() {
+        let network = settings.network()
+        guard network.wsProxyEnabled else { return }
+        saveNetworkAndApplyProxy(
+            enabled: true,
+            bind: network.wsProxyBind,
+            heartbeatSecs: network.wsProxyHeartbeatSecs,
+            maxSessions: network.wsProxyMaxSessions,
+            token: network.wsProxyAuthToken
+        )
     }
 
     func handleWsProxyScenePhase(_ phase: ScenePhase) {
@@ -201,9 +234,14 @@ final class AppModel: ObservableObject {
 
         if state == .ready {
             chats = client.chats()
+            refreshChatPagination()
             me = client.me()
         } else {
             chats = []
+            hasMoreMainChats = true
+            hasMoreArchivedChats = true
+            isLoadingMainChats = false
+            isLoadingArchivedChats = false
             contacts = []
             publicSearchResults = []
             isSearchingPublicChats = false
@@ -233,6 +271,7 @@ final class AppModel: ObservableObject {
 
     fileprivate func applyChatsChanged() {
         chats = client.chats()
+        refreshChatPagination()
         me = client.me()
         gifts = client.gifts()
         receivedGifts = client.receivedGifts()
@@ -807,10 +846,19 @@ final class AppModel: ObservableObject {
 
     func loadMoreChats() {
         client.loadChats()
+        refreshChatPagination()
     }
 
     func loadArchivedChats() {
         client.loadArchivedChats()
+        refreshChatPagination()
+    }
+
+    private func refreshChatPagination() {
+        hasMoreMainChats = client.hasMoreChats(archived: false)
+        hasMoreArchivedChats = client.hasMoreChats(archived: true)
+        isLoadingMainChats = client.isLoadingChats(archived: false)
+        isLoadingArchivedChats = client.isLoadingChats(archived: true)
     }
 
     func setChatArchived(_ chat: ChatInfo, archived: Bool) {
@@ -1037,6 +1085,7 @@ final class AppModel: ObservableObject {
         authState = client.authorizationState()
         authHint = client.authorizationHint()
         chats = client.chats()
+        refreshChatPagination()
         me = client.me()
     }
 

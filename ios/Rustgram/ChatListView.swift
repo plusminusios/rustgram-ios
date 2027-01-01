@@ -92,18 +92,40 @@ struct ChatListView: View {
                         .listRowBackground(RustgramConversationRowBackground(isUnread: isUnread))
                         .listRowSeparator(.visible)
                         .listRowSeparatorTint(appearance.palette.accent.opacity(0.20))
-                    }
-                    Button {
-                        if showArchive { model.loadArchivedChats() } else { model.loadMoreChats() }
-                    } label: {
-                        HStack {
-                            Spacer()
-                            Text("Загрузить ещё")
-                                .font(.subheadline)
-                            Spacer()
+                        .onAppear {
+                            guard searchQuery.isEmpty, filteredChats.last?.id == chat.id else { return }
+                            if showArchive {
+                                model.loadArchivedChats()
+                            } else {
+                                model.loadMoreChats()
+                            }
                         }
                     }
-                    .listRowBackground(appearance.palette.surface)
+                }
+
+                let isLoadingChats = showArchive ? model.isLoadingArchivedChats : model.isLoadingMainChats
+                let hasMoreChats = showArchive ? model.hasMoreArchivedChats : model.hasMoreMainChats
+                if searchQuery.isEmpty && (isLoadingChats || hasMoreChats) {
+                    if isLoadingChats {
+                        HStack {
+                            Spacer()
+                            ProgressView()
+                            Spacer()
+                        }
+                        .listRowBackground(appearance.palette.surface)
+                    } else {
+                        Button {
+                            if showArchive { model.loadArchivedChats() } else { model.loadMoreChats() }
+                        } label: {
+                            HStack {
+                                Spacer()
+                                Text("Загрузить ещё")
+                                    .font(.subheadline)
+                                Spacer()
+                            }
+                        }
+                        .listRowBackground(appearance.palette.surface)
+                    }
                 }
             }
             .listStyle(.plain)
@@ -176,18 +198,22 @@ struct ChatListView: View {
     @ViewBuilder
     private var emptyState: some View {
         VStack(spacing: 10) {
-            Image(systemName: searchQuery.isEmpty ? "bubble.left.and.bubble.right" : "magnifyingglass")
-                .font(.system(size: 36))
-                .foregroundStyle(appearance.palette.accent)
-                .accessibilityHidden(true)
-            Text(searchQuery.isEmpty ? (showArchive ? "Архив пуст" : "Пока нет чатов") : "Ничего не найдено")
-                .font(.system(.headline, design: appearance.typeDesign))
-            Text(searchQuery.isEmpty
-                 ? (showArchive ? "Здесь появятся архивированные чаты." : "Отправьте сообщение или дождитесь входящего.")
-                 : "Попробуйте изменить запрос.")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
+            if searchQuery.isEmpty && (showArchive ? model.isLoadingArchivedChats : model.isLoadingMainChats) {
+                ProgressView()
+            } else {
+                Image(systemName: searchQuery.isEmpty ? "bubble.left.and.bubble.right" : "magnifyingglass")
+                    .font(.system(size: 36))
+                    .foregroundStyle(appearance.palette.accent)
+                    .accessibilityHidden(true)
+                Text(searchQuery.isEmpty ? (showArchive ? "Архив пуст" : "Пока нет чатов") : "Ничего не найдено")
+                    .font(.system(.headline, design: appearance.typeDesign))
+                Text(searchQuery.isEmpty
+                     ? (showArchive ? "Здесь появятся архивированные чаты." : "Отправьте сообщение или дождитесь входящего.")
+                     : "Попробуйте изменить запрос.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 40)

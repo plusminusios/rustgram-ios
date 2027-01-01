@@ -123,9 +123,19 @@ impl TelegramClient {
         self.inner.search_chats(query)
     }
 
-    /// Запросить ещё чаты (TDLib сам решает, сколько вернуть за раз).
+    /// Загрузить следующую страницу основного списка чатов.
     pub fn load_chats(&self) {
         self.inner.load_chats();
+    }
+
+    /// Есть ли ещё чаты в основном списке или архиве.
+    pub fn has_more_chats(&self, archived: bool) -> bool {
+        self.inner.has_more_chats(archived)
+    }
+
+    /// Выполняется ли загрузка указанного списка.
+    pub fn is_loading_chats(&self, archived: bool) -> bool {
+        self.inner.is_loading_chats(archived)
     }
 
     pub fn load_archived_chats(&self) {

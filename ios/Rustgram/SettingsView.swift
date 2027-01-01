@@ -213,19 +213,19 @@ struct SettingsView: View {
     private var networkSection: some View {
         Section {
             Toggle("WebSocket-мост к TDLib", isOn: $proxyEnabled)
-                .onChange(of: proxyEnabled) { _ in pushNetwork() }
             if proxyEnabled {
                 TextField("Адрес", text: $proxyBind)
                     .font(.system(.body, design: .monospaced))
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
-                    .onSubmit { pushNetwork() }
                 Stepper("Heartbeat: \(Int(proxyHeartbeat)) с", value: $proxyHeartbeat, in: 5...120, step: 5)
-                    .onChange(of: proxyHeartbeat) { _ in pushNetwork() }
                 Stepper("Сессий: \(Int(proxyMaxSessions))", value: $proxyMaxSessions, in: 1...8, step: 1)
-                    .onChange(of: proxyMaxSessions) { _ in pushNetwork() }
                 SecureField("Токен (пусто — только localhost)", text: $proxyToken)
-                    .onSubmit { pushNetwork() }
+            }
+            Button {
+                pushNetwork()
+            } label: {
+                Label("Применить настройки моста", systemImage: "arrow.clockwise")
             }
             if let status = model.wsProxyStatus, status.running {
                 LabeledContent("Состояние", value: "запущен · \(status.bind)")

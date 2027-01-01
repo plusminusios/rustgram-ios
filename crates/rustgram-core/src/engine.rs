@@ -3,7 +3,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -57,6 +57,10 @@ struct State {
     last_handled_auth: Option<AuthState>,
     hint: String,
     chats: HashMap<i64, ChatInfo>,
+    main_chats_exhausted: bool,
+    archived_chats_exhausted: bool,
+    main_chats_requested_limit: i64,
+    archived_chats_requested_limit: i64,
     chat_notification_settings: HashMap<i64, Map<String, Value>>,
     chat_invite_permissions: HashMap<i64, bool>,
     messages: HashMap<ConversationId, Vec<MessageInfo>>,
@@ -91,11 +95,18 @@ struct State {
 
 enum Pending {
     GetChat,
+    GetChatForList {
+        archived: bool,
+        remaining: Arc<AtomicUsize>,
+    },
     GetChats {
         archived: bool,
+        requested_limit: i64,
+        load_reached_end: bool,
     },
-    LoadChats,
-    LoadArchivedChats,
+    LoadChats {
+        archived: bool,
+    },
     SetTdlibParameters,
     GetChatHistory {
         chat_id: i64,
@@ -322,6 +333,15 @@ impl ClientInner {
                     }
                 }
             }
+            Some(Pending::GetChatForList {
+                archived,
+                remaining,
+            }) => {
+                if j::type_of(&value) == "chat" && self.apply_chat(&value) {
+                    self.observer.on_chats_changed();
+                }
+                self.finish_list_chat_load(archived, &remaining);
+            }
             Some(Pending::CreatePrivateChat) => {
                 if kind == "chat" {
                     let Some(chat_id) = j::get_i64(&value, "id").filter(|id| *id != 0) else {
@@ -478,29 +498,38 @@ impl ClientInner {
                 }
                 self.finish_public_search_chat(generation, chat_id);
             }
-            Some(Pending::GetChats { archived }) => {
-                if !archived {
-                    self.chats_loading.store(false, Ordering::Release);
-                } else {
-                    self.archived_chats_loading.store(false, Ordering::Release);
-                }
-                let ids: Vec<i64> = value
+            Some(Pending::LoadChats { archived }) => self.request_chats(archived, false),
+            Some(Pending::GetChats {
+                archived,
+                requested_limit,
+                load_reached_end,
+            }) => {
+                let ids = value
                     .get("chat_ids")
                     .and_then(Value::as_array)
-                    .map(|items| items.iter().filter_map(j::value_i64).collect())
-                    .unwrap_or_default();
+                    .into_iter()
+                    .flatten()
+                    .filter_map(j::value_i64)
+                    .collect::<Vec<_>>();
+                let reached_end = load_reached_end
+                    || j::get_i64(&value, "total_count")
+                        .is_some_and(|count| count <= requested_limit);
+                self.set_chats_exhausted(archived, reached_end);
+                let remaining = Arc::new(AtomicUsize::new(ids.len()));
                 for chat_id in ids {
                     self.send_request(
                         "getChat",
                         Map::from_iter([("chat_id".to_owned(), int53_value(chat_id))]),
-                        Pending::GetChat,
+                        Pending::GetChatForList {
+                            archived,
+                            remaining: Arc::clone(&remaining),
+                        },
                     );
                 }
-            }
-            Some(Pending::LoadArchivedChats) => self.request_archived_chats(),
-            Some(Pending::LoadChats) => {
-                // `loadChats` лишь наполняет локальную базу; сами чаты
-                // забирает параллельный getChats.
+                if remaining.load(Ordering::Acquire) == 0 {
+                    self.set_chats_loading(archived, false);
+                }
+                self.observer.on_chats_changed();
             }
             Some(Pending::SetTdlibParameters) => {
                 // Успешная инициализация: дальше TDLib сам пришлёт
@@ -830,30 +859,33 @@ impl ClientInner {
                     .on_error(format!("Не удалось отправить сообщение: {message}"));
                 return;
             }
-            Some(Pending::GetChats { archived }) => {
-                if !archived {
-                    self.chats_loading.store(false, Ordering::Release);
-                } else {
-                    self.archived_chats_loading.store(false, Ordering::Release);
-                }
-                // 404 означает, что в этом списке больше нет чатов.
+            Some(Pending::LoadChats { archived }) => {
                 if code == 404 {
+                    self.request_chats(archived, true);
                     return;
                 }
+                self.set_chats_loading(archived, false);
+                self.observer.on_chats_changed();
             }
-            Some(Pending::LoadChats) => {
-                self.chats_loading.store(false, Ordering::Release);
-                // 404 от loadChats/getChats означает «чатов больше нет».
+            Some(Pending::GetChats { archived, .. }) => {
+                self.set_chats_loading(archived, false);
                 if code == 404 {
+                    self.set_chats_exhausted(archived, true);
+                    self.observer.on_chats_changed();
                     return;
                 }
+                self.observer.on_chats_changed();
             }
-            Some(Pending::LoadArchivedChats) => {
-                if code == 404 {
-                    self.request_archived_chats();
-                    return;
+            Some(Pending::GetChatForList {
+                archived,
+                remaining,
+            }) => {
+                self.finish_list_chat_load(archived, &remaining);
+                if code != 404 {
+                    self.observer
+                        .on_error(format!("Не удалось загрузить чат: {message}"));
                 }
-                self.archived_chats_loading.store(false, Ordering::Release);
+                return;
             }
             Some(Pending::GetChat | Pending::GetUser { .. }) if code == 404 => return,
             Some(Pending::GetGroupStatus {
@@ -2852,72 +2884,151 @@ impl ClientInner {
         if !self.is_ready() {
             return;
         }
+        if !self.has_more_chats(false) {
+            return;
+        }
         // Не запускаем второй запрос, пока не пришёл ответ на первый.
         if self.chats_loading.swap(true, Ordering::AcqRel) {
             return;
         }
 
-        // Схема TDLib 1.8+: getChats возвращает чаты С НАЧАЛА списка
-        // (offset_order/offset_chat_id из схемы удалены), поэтому страница
-        // запрашивается как «сколько уже в кеше + размер страницы».
-        // loadChats параллельно догружает новые чаты в локальную базу.
-        let limit = {
-            let state = self.state.lock().unwrap();
-            (state.chats.len() as i64 + CHATS_PAGE_SIZE).min(i32::MAX as i64)
-        };
-
-        self.send_request(
-            "getChats",
-            Map::from_iter([
-                ("chat_list".to_owned(), j::chat_list_main()),
-                ("limit".to_owned(), json!(limit)),
-            ]),
-            Pending::GetChats { archived: false },
-        );
-        self.send_request(
-            "loadChats",
-            Map::from_iter([
-                ("chat_list".to_owned(), j::chat_list_main()),
-                ("limit".to_owned(), json!(CHATS_PAGE_SIZE)),
-            ]),
-            Pending::LoadChats,
-        );
+        self.observer.on_chats_changed();
+        self.send_load_chats(false);
     }
 
     pub(crate) fn load_archived_chats(&self) {
         if !self.is_ready() {
             return;
         }
+        if !self.has_more_chats(true) {
+            return;
+        }
         if self.archived_chats_loading.swap(true, Ordering::AcqRel) {
             return;
         }
-        let limit = self.archived_chat_limit();
+        self.observer.on_chats_changed();
+        self.send_load_chats(true);
+    }
+
+    pub(crate) fn has_more_chats(&self, archived: bool) -> bool {
+        let state = self.state.lock().unwrap();
+        if archived {
+            !state.archived_chats_exhausted
+        } else {
+            !state.main_chats_exhausted
+        }
+    }
+
+    pub(crate) fn is_loading_chats(&self, archived: bool) -> bool {
+        if archived {
+            self.archived_chats_loading.load(Ordering::Acquire)
+        } else {
+            self.chats_loading.load(Ordering::Acquire)
+        }
+    }
+
+    fn send_load_chats(&self, archived: bool) {
         self.send_request(
             "loadChats",
             Map::from_iter([
-                ("chat_list".to_owned(), json!({"@type": "chatListArchive"})),
-                ("limit".to_owned(), json!(limit)),
+                (
+                    "chat_list".to_owned(),
+                    if archived {
+                        json!({"@type": "chatListArchive"})
+                    } else {
+                        j::chat_list_main()
+                    },
+                ),
+                (
+                    "limit".to_owned(),
+                    json!(if archived {
+                        ARCHIVE_PAGE_SIZE
+                    } else {
+                        CHATS_PAGE_SIZE
+                    }),
+                ),
             ]),
-            Pending::LoadArchivedChats,
+            Pending::LoadChats { archived },
         );
     }
 
-    fn archived_chat_limit(&self) -> i64 {
-        let state = self.state.lock().unwrap();
-        (state.chats.values().filter(|chat| chat.is_archived).count() as i64 + ARCHIVE_PAGE_SIZE)
-            .min(i32::MAX as i64)
-    }
-
-    fn request_archived_chats(&self) {
-        let limit = self.archived_chat_limit();
+    fn request_chats(&self, archived: bool, load_reached_end: bool) {
+        let limit = {
+            let mut state = self.state.lock().unwrap();
+            let count = state
+                .chats
+                .values()
+                .filter(|chat| {
+                    if archived {
+                        chat.is_archived
+                    } else {
+                        !chat.is_archived && chat.order != 0
+                    }
+                })
+                .count() as i64;
+            let page_size = if archived {
+                ARCHIVE_PAGE_SIZE
+            } else {
+                CHATS_PAGE_SIZE
+            };
+            let previous_limit = if archived {
+                state.archived_chats_requested_limit
+            } else {
+                state.main_chats_requested_limit
+            };
+            let limit = (count.max(previous_limit) + page_size).min(i32::MAX as i64);
+            if archived {
+                state.archived_chats_requested_limit = limit;
+            } else {
+                state.main_chats_requested_limit = limit;
+            }
+            limit
+        };
         self.send_request(
             "getChats",
             Map::from_iter([
-                ("chat_list".to_owned(), json!({"@type": "chatListArchive"})),
+                (
+                    "chat_list".to_owned(),
+                    if archived {
+                        json!({"@type": "chatListArchive"})
+                    } else {
+                        j::chat_list_main()
+                    },
+                ),
                 ("limit".to_owned(), json!(limit)),
             ]),
-            Pending::GetChats { archived: true },
+            Pending::GetChats {
+                archived,
+                requested_limit: limit,
+                load_reached_end,
+            },
         );
+    }
+
+    fn set_chats_loading(&self, archived: bool, is_loading: bool) {
+        let loading = if archived {
+            &self.archived_chats_loading
+        } else {
+            &self.chats_loading
+        };
+        loading.store(is_loading, Ordering::Release);
+    }
+
+    fn finish_list_chat_load(&self, archived: bool, remaining: &AtomicUsize) {
+        if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.set_chats_loading(archived, false);
+            self.observer.on_chats_changed();
+        }
+    }
+
+    fn set_chats_exhausted(&self, archived: bool, exhausted: bool) {
+        if let Ok(mut state) = self.state.lock() {
+            if archived {
+                state.archived_chats_exhausted = exhausted;
+            } else {
+                state.main_chats_exhausted = exhausted;
+            }
+        }
     }
 
     /// Перемещает чат между основным списком и архивом.
